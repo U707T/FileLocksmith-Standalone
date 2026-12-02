@@ -126,19 +126,24 @@ FileLocksmith-Standalone/
 ### 命令行
 ```powershell
 FileLocksmith.exe report.docx               # 文本列出占用者
-FileLocksmith.exe report.docx --json        # JSON 输出（方便脚本处理）
-FileLocksmith.exe report.docx --unlock      # 强制解除占用（关句柄，不结束进程）
+FileLocksmith.exe report.docx --json        # JSON 输出（方便脚本处理；错误信息一律走 stderr）
+FileLocksmith.exe report.docx --unlock      # 强制解除占用（关句柄，不结束进程；关闭前会复核句柄）
 FileLocksmith.exe app.lnk --kill            # 拖动快捷方式：结束该程序的整棵进程树
 FileLocksmith.exe report.docx --delete      # 删除文件（进回收站；被占用时先解除占用再删）
 FileLocksmith.exe report.docx --delete --no-unlock  # 同上，但绝不自动去关占用者的句柄
 FileLocksmith.exe locked.sys --delete-reboot # 安排重启后删除（需要管理员）
-FileLocksmith.exe C:\build --kill           # 结束所有占用该目录的进程
+FileLocksmith.exe C:\build --kill --yes     # 结束所有占用该目录的进程（目录必须显式 --yes）
 FileLocksmith.exe setup.exe --wait --timeout 60000   # 等文件解锁，最多 60 秒
 FileLocksmith.exe --elevate report.docx     # 提权后重开
 FileLocksmith.exe --register                # 添加右键菜单项（仅当前用户 HKCU）
 FileLocksmith.exe --unregister              # 移除右键菜单项
 FileLocksmith.exe --sendto                  # 加到「发送到」菜单（Win11 一级菜单可见）
 ```
+
+**目录 = 递归**：路径是目录时，占用检测会匹配目录下所有文件。`--unlock` / `--kill` 因此会作用于
+"该目录下所有文件"的句柄/进程，这两个动作对目录必须先加 `--yes`，否则只打印受影响范围并拒绝执行。
+
+**退出码**：`0` 成功；`1` 失败或部分失败（查询失败、动作被拒/失败都会返回 1），方便脚本判断。
 
 ### 拖入的语义
 
@@ -170,8 +175,16 @@ JSON 输出**只走 stdout**（警告、进度、"已强制关闭 N 个句柄"�
 所以可以直接 `| ConvertFrom-Json`。`unresolved` 是"打不开、没被检查"的路径：
 
 ```json
-{"processes":[{"pid":1234,"name":"foo.exe","user":"me","files":["C:\\x\\y.txt"]}],"unresolved":[]}
+{"processes":[{"pid":1234,"name":"foo.exe","user":"me","files":["C:\\x\\y.txt"]}],"unresolved":[],
+ "handlesQueryOk":true,"processesQueryOk":true,"closedHandles":0,"failedHandles":0,
+ "killedProcesses":0,"failedProcesses":0,"skippedProcesses":0}
 ```
+
+`handlesQueryOk` / `processesQueryOk` 为 `false` 时表示枚举失败（结果不可信，可试 `--elevate`）——
+这正是本工具刻意区分"查不到"和"没有占用"的地方，脚本应据此决定是否相信空列表。
+`--delete` 的 JSON 形如
+`{"action":"delete","paths":2,"scheduledReboot":false,"success":true,"deleted":2,"failed":0,"failures":[]}`，
+`--delete-reboot` 则 `action` 为 `deleteReboot`、`scheduledReboot` 为 `true`。
 
 > ⚠️ **PowerShell 用户注意**：这个 exe 是 Windows 子系统（为了双击不闪黑框），
 > PowerShell 7 会把它判定为图形程序 —— `& .\FileLocksmith.exe f.txt --json` 这种写法
@@ -200,6 +213,15 @@ DuplicateHandle(hProcess, (HANDLE)remoteHandle, GetCurrentProcess(),
 ```
 
 需要对该进程有 `PROCESS_DUP_HANDLE` 权限 —— 自己启动的进程普通权限即可，系统进程要管理员。
+
+**关闭前会复核句柄（2.5.0 起）**：句柄数值会被系统复用。如果扫描之后目标进程自己关掉了那个句柄、
+数值又被分配给了别的对象，直接按数值关就会关错东西。所以现在每条句柄都会先**单独复制一份引用**、
+用 `NtQueryObject` 取出对象名，与扫描时记录的内核路径比对：
+
+- 一致 → 才执行 `DUPLICATE_CLOSE_SOURCE` 关掉源句柄；
+- 不一致 / 复制失败（句柄已失效）→ 跳过，计入"已失效/已被复用，跳过"，**不关任何东西**。
+
+代价是每条句柄多两次系统调用；收益是"锁早就释放了/数值被复用了"这种情况不会误伤别的程序。
 
 **能做到什么 / 做不到什么**：
 
@@ -233,7 +255,7 @@ DuplicateHandle(hProcess, (HANDLE)remoteHandle, GetCurrentProcess(),
 
 > CI 已经**不再提供 Windows 10 的 runner**（`windows-2019` 已下线，只剩 Server 2022/2025 和 Win11-ARM），
 > 所以"适配 Win10"的依据是：目标版本/子系统版本声明 + 只用 Win7 起的 API + manifest 兼容性声明 +
-> **真机验证**（2026-10-10 在 Windows 10 22H2 上跑通 `tools\run-local-tests.ps1` 全部 11 个用例），
+> **真机验证**（2026-10-10 在 Windows 10 22H2 上跑通 `tools\run-local-tests.ps1` 当时那 11 个用例），
 > 并且 CI 会守住 PE/manifest 那几条（`Smoke test` 里断言 PE 机器类型、子系统版本、supportedOS GUID）。
 > 真机若在 Win10 上出问题，`--version` 的输出（含系统版本）可以直接贴进 issue。
 
@@ -322,9 +344,12 @@ Win11 的「发送到」在**一级菜单**里，比传统 verb 少点一步。
    （编译器与 CI 都抓不到）。计划把它抽成纯函数（输入：新请求/结果到达，输出：是否渲染/是否重扫）
    并加进 CI 用例。
 8. **运行时验证**：开发沙箱是 Linux(aarch64)，编不出也跑不了 Windows 程序，所以真机验证
-   由两处承担 —— CI 的 `windows-2022` job（11 个端到端用例）与真机一键自测
-   （2026-10-10 在 Windows 10 22H2 上 11/11 全过）。GUI 窗口的交互（点击、拖放）两者都覆盖不到，
+   由两处承担 —— CI 的 `windows-2022` job（15 个端到端用例）与真机一键自测
+   （2026-10-10 在 Windows 10 22H2 上跑通当时那套 11 个用例）。GUI 窗口的交互（点击、拖放）两者都覆盖不到，
    有问题请提 issue。
+9. **扫描期间关闭窗口要等扫描收尾**：2.4.0 起后台线程由主线程 `join()` 回收（避免线程跨 CRT 析构），
+   代价是扫描中关窗后进程会继续跑到这一轮结束（进程多/模块多时可能几十秒）。没有做"可中途取消"，
+   因为 `NtQueryObject` 的卡死只能靠跳杀线程处理，提前取消反而更容易踩到未定义行为。
 
 ---
 
@@ -334,58 +359,65 @@ Win11 的「发送到」在**一级菜单**里，比传统 verb 少点一步。
 
 | Job | 环境 | 干什么 |
 | --- | --- | --- |
-| `build-msvc` | `windows-2022` | CMake + VS 2022 编译 x64 → **功能自测** → 上传 `FileLocksmith-x64.exe` |
-| `build-mingw` | `ubuntu-latest` | MinGW-w64 交叉编译 → 上传 `FileLocksmith-x64-mingw.exe` |
-| `release` | `ubuntu-latest` | 若 `VERSION` 对应的 tag 还不存在 → 创建 Release 并附上两个 exe |
+| `build-msvc` | `windows-2022` | CMake + VS 2022 编译 x64 → PE/manifest 冒烟断言 → **功能自测** → 上传 `FileLocksmith-x64.exe` |
+| `build-mingw` | `ubuntu-latest` | MinGW-w64 交叉编译 → **产物冒烟断言**（x64 / GUI 子系统 6.0 / manifest GUID / 版本资源）→ 上传 `FileLocksmith-x64-mingw.exe` |
+| `release` | `ubuntu-latest` | 若 `VERSION` 对应的 tag 还不存在 → 创建 Release 并附上两个 exe；tag 已存在时检查 Release 附件是否齐全，不齐全直接失败 |
 
-**Windows runner 上的功能自测是真的端到端验证**（本地 Linux 沙箱跑不了 Windows 程序），一共 **11 个用例**：
+**功能自测是真的端到端验证**，用例只有一份：`tools/run-local-tests.ps1`，CI 直接调用它
+（`-Exe out\FileLocksmith-x64.exe`），本地和 CI 不会再各写一套断言。一共 **15 个用例**：
 
-1. 检出占用者（本进程用 `FileShare::None` 独占打开临时文件 → 断言输出里有该 PID）；
-2. 打不开的路径进 `unresolved`，不能被当成"没有占用"；
+1. `--version` 正常、退出码 0；
+2. 检出占用者（本进程用 `FileShare::None` 独占打开临时文件 → 断言输出里有该 PID）；
 3. `--kill` 结束占用进程；
-4. `--unlock` 关句柄但不结束进程（断言文件能打开了、进程还活着）；
-5. `--json` 的 stdout 只剩一行合法 JSON（`已强制关闭 …` 这类说明全在 stderr）；
-6. 右键菜单注册 / 移除（含 `%V` 与 `%1` 的区分）；
-7. 「发送到」快捷方式创建（走 IShellLink COM）；
-8. 没有占用时不误报；
-9. 快捷方式 → 展开整棵进程树 → 全部结束（含子进程）；
-10. `--delete`：被占用的文件先关句柄再删除，**占用进程不被杀**；
-11. `--delete --no-unlock`：不碰别人的句柄，失败即失败。
+4. 结束后重新查询：退出码 0、合法 JSON、`processes` 为空、`handlesQueryOk` 为 true（空输出/崩溃也算失败）；
+5. `--unlock` 关句柄但不结束进程（断言文件能打开了、进程还活着）；
+6. `--json` 的 stdout 只剩一行合法 JSON（`已强制关闭 …` 这类说明全在 stderr）；
+7. `--json` + 未知选项：退出码非 0、stdout 为空、错误在 stderr；
+8. 右键菜单 4 处注册 / 移除（含 `%V` 与 `%1`、命令行指向被测 exe、退出码）；
+9. 「发送到」快捷方式创建（走 IShellLink COM）；
+10. 快捷方式 → 展开整棵进程树 → 全部结束（含子进程，并核对 PID 复用防护没有误杀）；
+11. **多路径删除**：一条成功一条被占用 → 用同一份列表重试必须能删掉剩下的（回归：已删除路径不能中止整批）；
+12. `--delete --json` 输出结构（`action/success/deleted/failed/failures`）；
+13. 目录 + `--unlock/--kill` 的 `--yes` 门禁；
+14. 权限（ACL 拒绝）导致的删除失败**不能**被引导成"强制关句柄"；
+15. `--delete-reboot` 的 JSON 契约（非管理员下失败原因进 JSON；管理员模式跳过，避免真的写重启删除）。
 
-另有 `--version` 与 manifest / PE 兼容性断言。本机跑的是同一套：`tools\run-local-tests.ps1`。
+另有 `--version` 与 manifest / PE 兼容性断言（MSVC 与 MinGW 两个产物各一套，子系统版本严格 6.0）。
 
 发版流程（与本工作区其他项目一致）：
 
 ```bash
 # 1. 改版本号（唯一来源）
-echo "2.0.5" > VERSION          # 带 -rc 后缀（如 2.0.5-rc1）会自动发成 prerelease
+echo "2.6.0" > VERSION          # 带 -rc 后缀（如 2.6.0-rc1）会自动发成 prerelease
 # 2. CHANGELOG.md 顶部加一段
 # 3. 推送 → CI 全绿 → 自动创建 Release
-git add -A && git commit -m "chore: 发布 2.0.5" && git push origin main
+git add -A && git commit -m "chore: 发布 2.6.0" && git push origin main
 ```
 
-tag 已存在时 `release` job 只编译不重发，避免重复发布。
+tag 已存在时 `release` job 不会重发；但它会校验已有 Release 的两个附件，缺附件会**变红**而不是静默跳过。
 
 ## 12. 怎么测试
 
 ### 一键自测（与 CI 同一套用例）
 
 ```powershell
-# 解压后，在含 exe 的目录里：
-pwsh -File tools\run-local-tests.ps1 -Exe .\FileLocksmith-x64.exe
+# 从仓库根执行；产物在 build\Release\ 或 dist\（仓库里不放 exe）
+pwsh -File tools\run-local-tests.ps1 -Exe .\build\Release\FileLocksmith.exe
 # 若报 "SecurityError: …未进行数字签名"（执行策略为 AllSigned），给这次运行放行：
-pwsh -ExecutionPolicy Bypass -File tools\run-local-tests.ps1 -Exe .\FileLocksmith-x64.exe
+pwsh -ExecutionPolicy Bypass -File tools\run-local-tests.ps1 -Exe .\build\Release\FileLocksmith.exe
 # Windows PowerShell 5.1 也行：
-powershell -ExecutionPolicy Bypass -File tools\run-local-tests.ps1
+powershell -ExecutionPolicy Bypass -File tools\run-local-tests.ps1 -Exe .\dist\FileLocksmith.exe
 ```
 
-脚本会自己造"被独占占用的文件"、起测试进程、跑 **11 个用例**（与 CI 同一套），最后打印通过/失败数；
-全部通过退出码 0，有失败退出码 1。它只动自己起的测试进程和 `%TEMP%\fl-local-test`，
-右键菜单与「发送到」快捷方式是**临时注册后立刻清理**。
+脚本会自己造"被独占占用的文件"、起测试进程、跑 **15 个用例**（与 CI 同一份脚本），最后打印通过/失败/跳过数；
+全部通过退出码 0，有失败退出码 1。它只动自己起的测试进程和 `%TEMP%\fl-local-test`（或 `-WorkDir` 指定的目录）；
+右键菜单与「发送到」快捷方式是**先备份、跑完恢复**：原本没装就删掉，原本装了（哪怕指向别的 exe）就写回原值。
 
-> ⚠️ 别用管理员权限跑这个脚本：一是没必要，二是提权后能检测到/能结束的进程范围会变大，
-> 用例里"权限不足"那类预期可能变样。想专门测提权路径，手工跑 `FileLocksmith-x64.exe --elevate <文件>`，
-> 以及第 12 节图形界面清单里的"管理员模式拖放"一条。
+> ⚠️ 建议不要用管理员权限跑这个脚本：一是没必要，二是提权后能检测到/能结束的进程范围会变大，
+> 部分"权限不足"的预期会变样（脚本会自动跳过"重启后删除"那条用例，避免真的写入系统重启删除列表）。
+>
+> 只有句柄枚举被环境策略拒绝的受限终端才需要 `-SkipHandleTests` / `-SkipIntegrationTests`
+> （前者跳过"需要枚举系统句柄"的用例，后者跳过写 HKCU / 「发送到」的用例）；**CI 不带这两个开关**。
 
 ### 手工验证清单
 

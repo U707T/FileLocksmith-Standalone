@@ -19,12 +19,18 @@ see what's holding a file, kill the process, force-unlock it, or delete it. ~550
 | Command | What it does |
 | --- | --- |
 | `FileLocksmith.exe report.docx` | list whoever holds the file |
-| `FileLocksmith.exe report.docx --json` | machine-readable output (stdout is exactly one JSON line) |
-| `FileLocksmith.exe report.docx --unlock` | force-unlock: close their handles, **do not kill the process** |
-| `FileLocksmith.exe report.docx --kill` | kill the holding processes |
+| `FileLocksmith.exe report.docx --json` | machine-readable output (stdout is exactly one JSON line; errors go to stderr) |
+| `FileLocksmith.exe report.docx --unlock` | force-unlock: close their handles, **do not kill the process** (each handle is re-checked first) |
+| `FileLocksmith.exe report.docx --kill` | kill the holding processes (image path + creation time are verified first, so a reused PID is never killed) |
 | `FileLocksmith.exe app.lnk --kill` | kill that app's whole process tree (the Chrome / VS Code case) |
 | `FileLocksmith.exe report.docx --delete` | delete it (to the Recycle Bin; asks before force-closing handles) |
+| `FileLocksmith.exe report.docx --delete --no-unlock` | same, but never closes anyone else's handles |
 | `FileLocksmith.exe --register` | add an Explorer context-menu entry (HKCU, no admin needed) |
+
+> Passing a **directory** recurses into every file under it. `--unlock` / `--kill` on a directory
+> therefore acts on *all* files inside it, and requires an explicit `--yes`.
+>
+> Exit codes: `0` success; `1` failure or partial failure (query failure, refused/failed action).
 
 Everything else: `FileLocksmith.exe --help`.
 
@@ -32,11 +38,15 @@ Everything else: `FileLocksmith.exe --help`.
 
 - Culprit list: process / PID / user / how it holds the file (`handle ×N` or `module mapping`) / files,
   with multi-select and a right-click menu;
-- `Force unlock`: close other processes' file handles without killing them (with a risk prompt; scoped to the selection);
+- `Force unlock`: close other processes' file handles without killing them (with a risk prompt; scoped to the
+  selection; every handle is re-checked before closing, reused/stale handle values are skipped);
 - `Delete`: up to three confirmations (delete → force-close handles → delete on reboot) — works on locked files;
+  multiple paths are deleted **one by one**, so one failure no longer aborts the rest;
 - Drop a `.lnk` / `.exe`: expand the whole process tree and kill it in one go;
 - Explorer context menu + "Send to" entry; **drag & drop works in elevated mode too** (since 2.0.4);
-- Remembers window position/size and column widths; no config file, no logs, no telemetry.
+- Action results (how many processes killed / handles closed / paths deleted) stay visible in the status bar;
+- Remembers window position/size and column widths; a saved position on a now-missing monitor falls back to default;
+- No config file, no logs, no telemetry.
 
 ## Requirements
 
@@ -53,10 +63,11 @@ build-msvc.bat        :: Windows + VS 2022
 cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=toolchain-mingw.cmake -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ```
 
-## Local tests (same 11 cases as CI)
+## Local tests (the same 15 cases as CI)
 
 ```powershell
-pwsh -ExecutionPolicy Bypass -File tools\run-local-tests.ps1 -Exe .\FileLocksmith-x64.exe
+# run from the repo root; the built exe lives under build\Release\ or dist\ (no exe in the repo)
+pwsh -ExecutionPolicy Bypass -File tools\run-local-tests.ps1 -Exe .\build\Release\FileLocksmith.exe
 ```
 
 ## Known limitations
@@ -65,7 +76,8 @@ pwsh -ExecutionPolicy Bypass -File tools\run-local-tests.ps1 -Exe .\FileLocksmit
 - Force unlock is like yanking a USB drive from a running program: the holder may error out, crash or lose
   unsaved data — you get a confirmation, but it's your call;
 - Killing a process is a hard kill; there is no "save your work" graceful shutdown;
-- The GUI has no automated tests (CI covers the CLI paths only) — report drag & drop / button issues as an issue.
+- The GUI has no automated tests (CI covers the CLI paths only) — report drag & drop / button issues as an issue;
+- Closing the window during a scan waits for that scan to finish (can be tens of seconds on busy machines).
 
 ## More
 
