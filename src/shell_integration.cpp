@@ -54,6 +54,26 @@ namespace shell_integration
             return sendto_folder() + L"\\" + SendToLinkName;
         }
 
+        // 右键菜单写 4 个位置：安装 / 卸载 / 状态判断必须共用同一张表，
+        // 否则"只写了一部分"时会显示成"已安装"，点击反而变成移除。
+        struct MenuLocation
+        {
+            const wchar_t* key;
+            const wchar_t* argument;
+        };
+
+        const MenuLocation* menu_locations(size_t& count)
+        {
+            static const MenuLocation locations[] = {
+                { ContextMenuKeyFile, L"%1" },
+                { ContextMenuKeyDir, L"%1" },
+                { ContextMenuKeyDrive, L"%1" },
+                { ContextMenuKeyBackground, L"%V" },
+            };
+            count = ARRAYSIZE(locations);
+            return locations;
+        }
+
         bool create_shortcut(const std::wstring& link_path, const std::wstring& target, const std::wstring& arguments)
         {
             const HRESULT com_status = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -111,8 +131,16 @@ namespace shell_integration
 
     bool is_context_menu_installed()
     {
-        return reg_key_exists(HKEY_CURRENT_USER, ContextMenuKeyFile) ||
-               reg_key_exists(HKEY_CURRENT_USER, ContextMenuKeyDir);
+        size_t count = 0;
+        const MenuLocation* locations = menu_locations(count);
+        for (size_t i = 0; i < count; ++i)
+        {
+            if (!reg_key_exists(HKEY_CURRENT_USER, locations[i].key))
+            {
+                return false;   // 4 处缺一处就算没装（这样点一下是"安装"而不是"卸载"）
+            }
+        }
+        return count > 0;
     }
 
     bool install_context_menu()
@@ -127,23 +155,14 @@ namespace shell_integration
         const auto quoted_exe = app::quote_arg(exe);
 
         // 目录空白处的右键菜单拿不到 %1，必须用 %V（当前目录）
-        struct MenuLocation
-        {
-            const wchar_t* key;
-            const wchar_t* argument;
-        };
-        const MenuLocation locations[] = {
-            { ContextMenuKeyFile, L"%1" },
-            { ContextMenuKeyDir, L"%1" },
-            { ContextMenuKeyDrive, L"%1" },
-            { ContextMenuKeyBackground, L"%V" },
-        };
+        size_t count = 0;
+        const MenuLocation* locations = menu_locations(count);
 
         bool ok = true;
-        for (const auto& location : locations)
+        for (size_t i = 0; i < count; ++i)
         {
-            const std::wstring base(location.key);
-            const std::wstring command = quoted_exe + L" \"" + location.argument + L"\"";
+            const std::wstring base(locations[i].key);
+            const std::wstring command = quoted_exe + L" \"" + locations[i].argument + L"\"";
             ok = set_reg_string(HKEY_CURRENT_USER, base, nullptr, ContextMenuVerb) && ok;
             ok = set_reg_string(HKEY_CURRENT_USER, base, L"Icon", icon) && ok;
             ok = set_reg_string(HKEY_CURRENT_USER, base, L"MultiSelectModel", L"Player") && ok;
@@ -154,10 +173,14 @@ namespace shell_integration
 
     bool uninstall_context_menu()
     {
+        size_t count = 0;
+        const MenuLocation* locations = menu_locations(count);
+
         bool ok = true;
-        for (const auto* key : { ContextMenuKeyFile, ContextMenuKeyDir, ContextMenuKeyDrive, ContextMenuKeyBackground })
+        for (size_t i = 0; i < count; ++i)
         {
-            if (RegDeleteTreeW(HKEY_CURRENT_USER, key) != ERROR_SUCCESS &&
+            const std::wstring key(locations[i].key);
+            if (RegDeleteTreeW(HKEY_CURRENT_USER, key.c_str()) != ERROR_SUCCESS &&
                 reg_key_exists(HKEY_CURRENT_USER, key))
             {
                 ok = false;
@@ -169,7 +192,22 @@ namespace shell_integration
     bool is_sendto_installed()
     {
         const auto path = sendto_link_path();
-        return !path.empty() && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+        if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+        {
+            return false;
+        }
+
+        // 只看"文件在不在"不够：exe 换过目录/版本后旧快捷方式指向一个不存在的路径，
+        // 那样界面会一直提示"已经有 FileLocksmith 了"却永远修不好。这里解析目标，
+        // 和当前 exe 不同就当作"未安装"（安装会覆盖保存）。
+        std::wstring target;
+        std::wstring arguments;
+        if (!resolve_shortcut(path, target, arguments))
+        {
+            return false;
+        }
+        const auto exe = app::executable_path();
+        return !exe.empty() && _wcsicmp(target.c_str(), exe.c_str()) == 0;
     }
 
     bool install_sendto_shortcut()

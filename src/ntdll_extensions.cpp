@@ -280,6 +280,11 @@ std::vector<NtdllExtensions::HandleInfo> NtdllExtensions::handles(bool* ok) noex
     std::atomic<ULONG> i = 0;
     std::atomic<ULONG_PTR> handle_count = info_ptr->NumberOfHandles;
     std::atomic<HANDLE> handle_copy = NULL;
+    // 工作线程自己的 Win32 句柄。不能直接用 std::thread::native_handle()：
+    // 在 posix 线程模型的 MinGW（winpthreads / llvm-mingw）里它是 pthread_t（整数），
+    // 交给 TerminateThread 既编不过也关不掉线程。由工作线程自己复制一份真句柄，
+    // win32 / posix 两种线程模型行为一致。
+    std::atomic<HANDLE> worker_thread{ nullptr };
     ULONG previous_i;
 
     while (i < handle_count)
@@ -290,6 +295,12 @@ std::vector<NtdllExtensions::HandleInfo> NtdllExtensions::handles(bool* ok) noex
         // We need to offload the cycle to another thread and keep track of progress to terminate and resume when needed.
         // Unfortunately, there are no alternative APIs to what we're using that accept timeouts. (NtQueryObject and GetFileType)
         auto offload_function = std::thread([&] {
+            if (HANDLE self = nullptr;
+                DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self, 0, FALSE, DUPLICATE_SAME_ACCESS))
+            {
+                worker_thread.store(self);
+            }
+
             for (; i < handle_count; i++)
             {
                 handle_copy = NULL;
@@ -351,7 +362,13 @@ std::vector<NtdllExtensions::HandleInfo> NtdllExtensions::handles(bool* ok) noex
             Sleep(200); // Timeout in milliseconds for detecting that the system hangs on getting information for a handle.
             if (i >= handle_count)
             {
-                // We're done.
+                // We're done. 回收工作线程句柄：线程已经跑完循环会自己退出，
+                // 这里只关掉我们持有的那份引用（工作线程在进入循环前就登记完了句柄，
+                // 之后不再访问 worker_thread，所以这里关它是安全的）。
+                if (HANDLE self = worker_thread.exchange(nullptr))
+                {
+                    CloseHandle(self);
+                }
                 break;
             }
 
@@ -361,7 +378,17 @@ std::vector<NtdllExtensions::HandleInfo> NtdllExtensions::handles(bool* ok) noex
 
                 // HACK: This is unsafe and may leak something, but looks like there's no way to properly clean up a thread when it's hanging on a system call.
                 // 因为要在这条路径上杀线程：工作线程里不允许写任何共享容器 / 拿锁（见函数开头说明）。
-                TerminateThread(offload_function.native_handle(), 1);
+                HANDLE victim = nullptr;
+                for (int wait_ms = 0; wait_ms < 100 && (victim = worker_thread.load()) == nullptr; ++wait_ms)
+                {
+                    Sleep(1);   // 线程刚起来时句柄还没登记好：短暂等一下，别把它当成"拿不到"
+                }
+                worker_thread.store(nullptr);
+                if (victim != nullptr)
+                {
+                    TerminateThread(victim, 1);
+                    CloseHandle(victim);
+                }
 
                 // Close Handles that might be lingering.
                 if (handle_copy != NULL)
@@ -483,6 +510,7 @@ std::vector<NtdllExtensions::ProcessInfo> NtdllExtensions::processes_ex(bool* ok
         item.name = unicode_to_str(info_ptr->ImageName);
         item.pid = static_cast<DWORD>(reinterpret_cast<uintptr_t>(info_ptr->UniqueProcessId));
         item.parent_pid = static_cast<DWORD>(reinterpret_cast<uintptr_t>(info_ptr->InheritedFromUniqueProcessId));
+        item.create_time = info_ptr->CreateTime.QuadPart;
 
         if (include_modules)
         {

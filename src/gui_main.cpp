@@ -52,6 +52,17 @@ namespace gui::detail
             return;
         }
 
+        // 破坏性动作的结果说明（"已结束 N 个进程"…）在动作之后立刻进入重扫，
+        // 会被"正在扫描…"覆盖；这里把它拼到最终状态文字前面，保证用户看得到。
+        auto apply_action_note = [](std::wstring text) {
+            if (!ui().action_note.empty())
+            {
+                text = ui().action_note + text;
+                ui().action_note.clear();
+            }
+            return text;
+        };
+
         // worker 在投递完成消息后仍然是 joinable；在主线程消费 payload 时回收它，
         // 不让后台线程跨越窗口/CRT 的生命周期。
         if (ui().worker.joinable())
@@ -76,7 +87,12 @@ namespace gui::detail
             if (ui().search_pending)
             {
                 ui().search_pending = false;
-                start_search();
+                start_search();   // action_note 留给新一轮完成消息合并
+            }
+            else if (!ui().action_note.empty())
+            {
+                set_status(ui().action_note);
+                ui().action_note.clear();
             }
             return;
         }
@@ -97,15 +113,15 @@ namespace gui::detail
 
             if (!payload->error.empty())
             {
-                set_status(payload->error);
+                set_status(apply_action_note(payload->error));
             }
             else if (!payload->locks.handles_query_ok)
             {
-                set_status(L"句柄枚举失败：结果不可信，请在「工具」菜单里选「以管理员身份重启」后重试。");
+                set_status(apply_action_note(L"句柄枚举失败：结果不可信，请在「工具」菜单里选「以管理员身份重启」后重试。"));
             }
             else
             {
-                set_status(L"进程枚举失败：结果不完整，请重新检查或在「工具」菜单里选「以管理员身份重启」。");
+                set_status(apply_action_note(L"进程枚举失败：结果不完整，请重新检查或在「工具」菜单里选「以管理员身份重启」。"));
             }
         }
         else
@@ -120,9 +136,9 @@ namespace gui::detail
             const auto unresolved = payload->locks.unresolved_paths.size();
             if (ui().results.empty())
             {
-                set_status(unresolved == 0
-                               ? L"没有进程正在占用这些文件。"
-                               : L"没有进程占用 —— 但有 " + std::to_wstring(unresolved) + L" 个路径打不开（不存在或没权限），实际没有被检查。");
+                set_status(apply_action_note(unresolved == 0
+                                                 ? L"没有进程正在占用这些文件。"
+                                                 : L"没有进程占用 —— 但有 " + std::to_wstring(unresolved) + L" 个路径打不开（不存在或没权限），实际没有被检查。"));
             }
             else
             {
@@ -140,7 +156,7 @@ namespace gui::detail
                 {
                     text += L"，系统进程可能因权限不足而看不到";
                 }
-                set_status(text);
+                set_status(apply_action_note(text));
             }
         }
 
@@ -231,6 +247,9 @@ namespace gui::detail
             }
             update_header();
             layout(hwnd);
+            // 空窗口启动时没有扫描/没有结果：初始按钮状态必须自己算一次，
+            // 否则"结束进程/强制解锁/删除"会全部亮着（和文档承诺相反）。
+            update_button_states();
             return 0;
 
         case WM_GETMINMAXINFO:
@@ -568,6 +587,7 @@ namespace gui
         ui().instance = GetModuleHandleW(nullptr);
         ui().closing = false;
         ui().search_pending = false;
+        ui().action_note.clear();
         initialize_paths(paths);
 
         // Multi-select from the shell starts one process per file: hand the paths
@@ -606,13 +626,46 @@ namespace gui
         RegisterClassExW(&window_class);
 
         ui().saved_state = ui_state::load();
-        const int window_x = ui().saved_state.x != INT_MIN ? ui().saved_state.x : CW_USEDEFAULT;
-        const int window_y = ui().saved_state.y != INT_MIN ? ui().saved_state.y : CW_USEDEFAULT;
+        int window_x = ui().saved_state.x != INT_MIN ? ui().saved_state.x : CW_USEDEFAULT;
+        int window_y = ui().saved_state.y != INT_MIN ? ui().saved_state.y : CW_USEDEFAULT;
         // 默认尺寸按内容给：空着启动时不需要一块 900×600 的大白板；有路径时把列表留足
         const int default_width = 860;
         const int default_height = ui().paths.empty() ? 460 : 620;
-        const int window_width = ui().saved_state.width > 480 ? ui().saved_state.width : default_width;
-        const int window_height = ui().saved_state.height > 320 ? ui().saved_state.height : default_height;
+        int window_width = ui().saved_state.width > 480 ? ui().saved_state.width : default_width;
+        int window_height = ui().saved_state.height > 320 ? ui().saved_state.height : default_height;
+
+        // 保存的坐标可能属于一块已经被拔掉/改了分辨率的显示器：落在任何显示器之外
+        // 就退回系统默认位置，否则用户看到的是"双击了但什么都没出现"。
+        if (window_x != CW_USEDEFAULT && window_y != CW_USEDEFAULT)
+        {
+            RECT restored{ window_x, window_y, window_x + window_width, window_y + window_height };
+            if (MonitorFromRect(&restored, MONITOR_DEFAULTTONULL) == nullptr)
+            {
+                window_x = CW_USEDEFAULT;
+                window_y = CW_USEDEFAULT;
+            }
+        }
+
+        // 再夹到当前工作区以内（换到更小的屏幕/更高 DPI 时窗口不要超出可用区域）。
+        POINT anchor{ window_x == CW_USEDEFAULT ? 0 : window_x, window_y == CW_USEDEFAULT ? 0 : window_y };
+        if (HMONITOR monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTOPRIMARY))
+        {
+            MONITORINFO monitor_info{};
+            monitor_info.cbSize = sizeof(monitor_info);
+            if (GetMonitorInfoW(monitor, &monitor_info))
+            {
+                const int work_width = monitor_info.rcWork.right - monitor_info.rcWork.left;
+                const int work_height = monitor_info.rcWork.bottom - monitor_info.rcWork.top;
+                if (window_width > work_width)
+                {
+                    window_width = work_width;
+                }
+                if (window_height > work_height)
+                {
+                    window_height = work_height;
+                }
+            }
+        }
 
         HWND window = CreateWindowExW(0, WndClassName, WindowTitle, WS_OVERLAPPEDWINDOW,
                                       window_x, window_y, window_width, window_height,

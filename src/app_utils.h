@@ -25,6 +25,15 @@ namespace app
     bool is_process_elevated();
     bool enable_debug_privilege();
     bool terminate_process(DWORD pid);
+    // 结束进程前先确认"还是扫描结果里的那个进程"：PID 会被系统复用，扫描到点击之间
+    // 那个 PID 可能已经属于另一个新进程。镜像路径与创建时间任一不符就跳过（不杀）。
+    enum class TerminateResult
+    {
+        ok,
+        skipped,   // 进程已退出或 PID 已被复用 —— 目标其实已经不在，不算失败
+        failed,    // 打不开/没有权限/结束失败
+    };
+    TerminateResult terminate_process_checked(DWORD pid, const std::wstring& image_path, long long create_time, std::wstring& reason);
     std::wstring executable_path();
     std::wstring quote_arg(const std::wstring& arg);
     bool relaunch_elevated(const std::vector<std::wstring>& args);

@@ -5,15 +5,25 @@
 
 #include <shellapi.h>
 
-static bool is_directory(const std::wstring path)
+namespace
 {
-    DWORD attributes = GetFileAttributesW(path.c_str());
-    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY);
-}
+    bool is_directory(const std::wstring& path)
+    {
+        DWORD attributes = GetFileAttributesW(path.c_str());
+        return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY);
+    }
 
-static constexpr bool starts_with(std::wstring_view whole, std::wstring_view part)
-{
-    return whole.size() >= part.size() && whole.substr(0, part.size()) == part;
+    constexpr bool starts_with(std::wstring_view whole, std::wstring_view part)
+    {
+        return whole.size() >= part.size() && whole.substr(0, part.size()) == part;
+    }
+
+    // 内核路径比较：同一个对象两次取到的名字大小写应当一致，但系统偶尔会有
+    // 大小写差异（不同打开路径），比较时忽略大小写更稳。
+    bool same_kernel_name(const std::wstring& left, const std::wstring& right)
+    {
+        return !left.empty() && !right.empty() && _wcsicmp(left.c_str(), right.c_str()) == 0;
+    }
 }
 
 LocksmithResult find_locks(const std::vector<std::wstring>& paths, bool include_modules)
@@ -115,7 +125,8 @@ LocksmithResult find_locks(const std::vector<std::wstring>& paths, bool include_
                 process_info.pid,
                 process_info.user,
                 std::vector(it->second.begin(), it->second.end()),
-                process_info.image_path });
+                process_info.image_path,
+                process_info.create_time });
         }
     }
 
@@ -147,9 +158,13 @@ namespace
     }
 }
 
-size_t release_handles(const std::vector<LockedHandle>& handles, std::vector<std::wstring>& failures)
+size_t release_handles(const std::vector<LockedHandle>& handles, std::vector<std::wstring>& failures, size_t* skipped)
 {
     size_t closed = 0;
+    size_t forgotten = 0;
+
+    // 复核句柄指向用它（只有 file_handle_to_kernel_name 一个用途）
+    NtdllExtensions nt_ext;
 
     // 同一个进程只 OpenProcess 一次
     std::map<DWORD, HANDLE> process_cache;
@@ -184,6 +199,34 @@ size_t release_handles(const std::vector<LockedHandle>& handles, std::vector<std
             continue;
         }
 
+        // 第一步：复制一份**独立引用**用于复核。复制失败说明那个句柄已经不存在
+        // （目标进程自己关掉了它）—— 锁其实已经释放，记入 skipped，不关任何东西。
+        HANDLE probe = nullptr;
+        if (!DuplicateHandle(process,
+                             reinterpret_cast<HANDLE>(item.handle),
+                             GetCurrentProcess(),
+                             &probe,
+                             0,
+                             FALSE,
+                             DUPLICATE_SAME_ACCESS))
+        {
+            ++forgotten;
+            continue;
+        }
+
+        // 复核这个句柄现在还指不指向扫描时的那个对象。句柄数值会被系统复用，
+        // 隔了一段时间再按数值关，可能关掉目标进程里另一个不相干的句柄。
+        // 只查"本来就要关的这几条"，而且这些句柄在扫描时刚成功取过名字，
+        // 挂死风险远低于遍历全系统句柄。
+        const std::wstring current_name = nt_ext.file_handle_to_kernel_name(probe);
+        CloseHandle(probe);
+        if (!same_kernel_name(current_name, item.kernel_name))
+        {
+            ++forgotten;
+            continue;
+        }
+
+        // 第二步：复核通过，复制的同时关掉源进程里的那个句柄。
         // DUPLICATE_CLOSE_SOURCE 会在复制的同时关掉源进程里的那个句柄，
         // 于是它持有的文件锁就被释放了 —— 进程本身不受影响（但那个句柄值作废）。
         HANDLE duplicate = nullptr;
@@ -216,6 +259,10 @@ size_t release_handles(const std::vector<LockedHandle>& handles, std::vector<std
         }
     }
 
+    if (skipped != nullptr)
+    {
+        *skipped = forgotten;
+    }
     return closed;
 }
 
@@ -266,7 +313,7 @@ std::vector<ProcessResult> find_application_processes(const std::wstring& execut
     {
         if (pids.count(process.pid) != 0)
         {
-            result.push_back(ProcessResult{ process.name, process.pid, process.user, { process.image_path }, process.image_path });
+            result.push_back(ProcessResult{ process.name, process.pid, process.user, { process.image_path }, process.image_path, process.create_time });
         }
     }
 
@@ -340,74 +387,160 @@ namespace
         swprintf(buffer, 128, L"错误码 %d (0x%X)", code, code);
         return buffer;
     }
+
+    // 单条 SHFileOperation：列表只有一个路径，失败不会牵连别的路径。
+    bool delete_one(const std::wstring& path, int& code)
+    {
+        const std::wstring full = absolute_path(path);
+        std::vector<wchar_t> list(full.begin(), full.end());
+        list.push_back(L'\0');
+        list.push_back(L'\0');
+
+        SHFILEOPSTRUCTW operation{};
+        operation.wFunc = FO_DELETE;
+        operation.pFrom = list.data();
+        // FOF_ALLOWUNDO：进回收站（可撤销）；其余标志位是"别弹系统 UI，我们自己确认过"
+        operation.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
+
+        const int status = SHFileOperationW(&operation);
+        if (status == 0 && !operation.fAnyOperationsAborted)
+        {
+            code = 0;
+            return true;
+        }
+        code = operation.fAnyOperationsAborted ? 0x75 : status;
+        return false;
+    }
+
+    std::wstring failure_message(int code)
+    {
+        std::wstring message = describe_shell_error(code);
+        return message.empty() ? L"未知错误" : message;
+    }
+}
+
+DeleteReport delete_paths_report(const std::vector<std::wstring>& paths)
+{
+    DeleteReport report;
+    for (const auto& path : paths)
+    {
+        int code = 0;
+        if (delete_one(path, code))
+        {
+            report.done.push_back(path);
+        }
+        else
+        {
+            report.failures.push_back(DeleteFailure{ path, code, failure_message(code) });
+        }
+    }
+    return report;
 }
 
 bool delete_paths(const std::vector<std::wstring>& paths, std::wstring& error, int* error_code)
+{
+    const DeleteReport report = delete_paths_report(paths);
+    if (report.ok())
+    {
+        if (error_code != nullptr)
+        {
+            *error_code = 0;
+        }
+        error.clear();
+        return true;
+    }
+
+    if (error_code != nullptr)
+    {
+        *error_code = report.failures.front().code;
+    }
+    error = report.failures.front().message;
+    return false;
+}
+
+DeleteReport delete_on_reboot_report(const std::vector<std::wstring>& paths)
+{
+    DeleteReport report;
+    for (const auto& path : paths)
+    {
+        // MOVEFILE_DELAY_UNTIL_REBOOT 会把删除操作写进 PendingFileRenameOperations，
+        // 需要管理员权限；而且不进回收站。
+        const std::wstring full = absolute_path(path);
+        if (MoveFileExW(full.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT))
+        {
+            report.done.push_back(path);
+            continue;
+        }
+
+        const auto code = static_cast<int>(GetLastError());
+        std::wstring message = failure_message(code);
+        if (code == ERROR_ACCESS_DENIED)
+        {
+            message += L"（“重启后删除”需要管理员权限）";
+        }
+        report.failures.push_back(DeleteFailure{ path, code, message });
+    }
+    return report;
+}
+
+bool delete_on_reboot(const std::vector<std::wstring>& paths, std::wstring& error)
+{
+    const DeleteReport report = delete_on_reboot_report(paths);
+    if (report.ok())
+    {
+        error.clear();
+        return true;
+    }
+    error = report.failures.front().message;
+    return false;
+}
+
+bool is_file_locked_error(int code)
+{
+    // 只有"共享冲突"才是明确的"文件被别的进程占用、关句柄可能有用"。
+    // 权限/属性/映射导致的失败去关句柄没有任何用（见 is_permission_error）。
+    return code == ERROR_SHARING_VIOLATION;
+}
+
+bool is_permission_error(int code)
+{
+    return code == ERROR_ACCESS_DENIED ||     // 5：ACL / 只读属性 / 被映射
+           code == 0x78 ||                    // DE_ACCESSDENIEDSRC
+           code == 0x7E;                      // DE_FLDDESTISFILE（目标被同名文件挡住）
+}
+
+bool probe_delete_blocked_by_holder(const std::wstring& path, int* error_code)
 {
     if (error_code != nullptr)
     {
         *error_code = 0;
     }
 
-    if (paths.empty())
+    // 以 DELETE 权限试打开：目标被别的进程独占占用时 CreateFileW 会返回共享冲突；
+    // 而 ACL 拒绝 / 文件被当成 DLL 映射时返回的是拒绝访问 —— 后者强制关句柄没有用。
+    const std::wstring full = absolute_path(path);
+    HANDLE handle = CreateFileW(full.c_str(),
+                                DELETE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr,
+                                OPEN_EXISTING,
+                                FILE_FLAG_BACKUP_SEMANTICS,
+                                nullptr);
+    if (handle != INVALID_HANDLE_VALUE)
     {
-        return true;
+        CloseHandle(handle);
+        return false;   // 能拿到 DELETE 权限：失败原因不是"被占用"
     }
 
-    // SHFileOperation 要求路径列表以双 \0 结尾
-    std::vector<wchar_t> list;
-    for (const auto& path : paths)
-    {
-        const std::wstring full = absolute_path(path);
-        list.insert(list.end(), full.begin(), full.end());
-        list.push_back(L'\0');
-    }
-    list.push_back(L'\0');
-
-    SHFILEOPSTRUCTW operation{};
-    operation.wFunc = FO_DELETE;
-    operation.pFrom = list.data();
-    // FOF_ALLOWUNDO：进回收站（可撤销）；其余标志位是"别弹系统 UI，我们自己确认过"
-    operation.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
-
-    const int status = SHFileOperationW(&operation);
-    if (status == 0 && !operation.fAnyOperationsAborted)
-    {
-        return true;
-    }
-
+    const DWORD code = GetLastError();
     if (error_code != nullptr)
     {
-        *error_code = status;
+        *error_code = static_cast<int>(code);
     }
-    error = operation.fAnyOperationsAborted ? L"操作被取消" : describe_shell_error(status);
-    return false;
+    return code == ERROR_SHARING_VIOLATION;
 }
 
-bool delete_on_reboot(const std::vector<std::wstring>& paths, std::wstring& error)
+bool is_path_present(const std::wstring& path)
 {
-    for (const auto& path : paths)
-    {
-        // MOVEFILE_DELAY_UNTIL_REBOOT 会把删除操作写进 PendingFileRenameOperations，
-        // 需要管理员权限；而且不进回收站。
-        const std::wstring full = absolute_path(path);
-        if (!MoveFileExW(full.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT))
-        {
-            const auto code = GetLastError();
-            error = describe_shell_error(static_cast<int>(code));
-            if (code == ERROR_ACCESS_DENIED)
-            {
-                error += L"（“重启后删除”需要管理员权限）";
-            }
-            return false;
-        }
-    }
-    return true;
-}
-
-bool is_file_locked_error(int code)
-{
-    // ERROR_SHARING_VIOLATION / ERROR_ACCESS_DENIED / DE_ACCESSDENIEDSRC(0x78)：
-    // 删除失败时只有这几类错误码意味着"文件被占用、重试可能有用"。
-    return code == ERROR_SHARING_VIOLATION || code == ERROR_ACCESS_DENIED || code == 0x78;
+    return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
