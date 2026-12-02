@@ -37,6 +37,15 @@ function Write-Ok([string]$Text)   { $script:Passed++;  Write-Host "  [通过] $
 function Write-Bad([string]$Text)  { $script:Failed++;  Write-Host "  [失败] $Text" -ForegroundColor Red }
 function Write-Skip([string]$Text) { $script:Skipped++; Write-Host "  [跳过] $Text" -ForegroundColor Yellow }
 
+# 把 8.3 短路径展开成长路径（工具的内核路径匹配对短路径不可靠，测试统一走长路径）
+Add-Type -Namespace FLTest -Name Paths -MemberDefinition '[DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern uint GetLongPathNameW(string shortPath, System.Text.StringBuilder longPath, uint bufferLength);'
+function ConvertTo-LongPath([string]$path) {
+    $buffer = New-Object System.Text.StringBuilder 32768
+    $length = [FLTest.Paths]::GetLongPathNameW($path, $buffer, 32768)
+    if ($length -gt 0) { return $buffer.ToString() }
+    return $path
+}
+
 # ---------------------------------------------------------------- 路径与参数
 $script:ExePath = if ($Exe -ne '') {
     (Resolve-Path -LiteralPath $Exe -ErrorAction Stop).Path
@@ -50,7 +59,18 @@ $script:ExePath = if ($Exe -ne '') {
 }
 if (-not (Test-Path -LiteralPath $script:ExePath)) { throw "exe 不存在: $script:ExePath" }
 
-$script:Work = if ($WorkDir -ne '') { $WorkDir } else { Join-Path $env:TEMP 'fl-local-test' }
+$script:Work = if ($WorkDir -ne '') {
+    $WorkDir
+} elseif ($env:RUNNER_TEMP) {
+    # CI（windows-2022）的 TEMP 是 8.3 短路径（C:\Users\RUNNER~1\...），
+    # 而工具按内核路径做字符串匹配，短路径会匹配不到占用者（2.4.0 就有这个限制）。
+    # 测试用 RUNNER_TEMP（长路径）绕开它，保证测的是产品行为而不是路径形式。
+    Join-Path $env:RUNNER_TEMP 'fl-local-test'
+} else {
+    Join-Path $env:TEMP 'fl-local-test'
+}
+New-Item -ItemType Directory -Force -Path $script:Work | Out-Null
+$script:Work = ConvertTo-LongPath $script:Work
 if (Test-Path -LiteralPath $script:Work) { Remove-Item -LiteralPath $script:Work -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $script:Work | Out-Null
 $script:TestFile = Join-Path $script:Work 'locked.txt'
