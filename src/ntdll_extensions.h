@@ -31,6 +31,8 @@ public:
         // 主模块（exe）完整路径：用来判断"这个进程是不是由某个 exe 启动的"
         std::wstring image_path;
         std::vector<std::wstring> modules;
+        // 进程创建时间（FILETIME 64 位值）：PID 复用后用它确认"还是同一个进程"
+        long long create_time = 0;
     };
 
     struct HandleInfo

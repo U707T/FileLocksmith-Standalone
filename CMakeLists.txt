@@ -18,6 +18,10 @@ set(FL_VERSION_PATCH ${CMAKE_MATCH_3})
 message(STATUS "FileLocksmith 版本: ${FL_VERSION} (${FL_VERSION_MAJOR}.${FL_VERSION_MINOR}.${FL_VERSION_PATCH})")
 configure_file(res/version.h.in ${CMAKE_CURRENT_BINARY_DIR}/version.h @ONLY)
 
+# file(READ)/configure_file 不会让 CMake 在 VERSION 变化时自动重跑 configure：
+# 只执行 `cmake --build` 的增量流程会沿用旧版本号。显式登记依赖。
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
+
 add_executable(FileLocksmith WIN32
     src/main.cpp
     src/app_utils.cpp
@@ -55,7 +59,11 @@ if (MSVC)
     target_link_options(FileLocksmith PRIVATE /MANIFEST:NO)
 else()
     target_compile_options(FileLocksmith PRIVATE -Wall -Wextra -Wno-unused-parameter)
-    target_link_options(FileLocksmith PRIVATE -static -static-libgcc -static-libstdc++ -Wl,-e,mainCRTStartup)
+    # 子系统版本必须显式钉死在 6.0（Vista/Win7 都能加载）：MinGW-w64 的默认值随
+    # 工具链版本浮动，Ubuntu 上的 mingw 某天升到 6.2 就会让 Win7 用户拿到一个
+    # "不是有效的 Win32 应用程序"。CI 里也断言了产物是 6.0。
+    target_link_options(FileLocksmith PRIVATE -static -static-libgcc -static-libstdc++ -Wl,-e,mainCRTStartup
+                        -Wl,--major-subsystem-version,6 -Wl,--minor-subsystem-version,0)
 endif()
 
 set_target_properties(FileLocksmith PROPERTIES OUTPUT_NAME "FileLocksmith")

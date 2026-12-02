@@ -86,15 +86,32 @@ namespace gui::detail
         // 否则旧的列宽总和可能超过现在的窗口宽度 —— 列表下面就会一直挂着一条横向滚动条。
         if (ui().saved_state.column_count >= COLUMN_COUNT && !ui().columns_restored)
         {
-            int used = 0;
+            int widths[COLUMN_COUNT - 1] = {};
+            int original_total = 0;
             for (int i = 0; i < COLUMN_COUNT - 1; ++i)
             {
-                if (ui().saved_state.columns[i] > 0)
+                widths[i] = ui().saved_state.columns[i] > 0 ? ui().saved_state.columns[i] : scale(120);
+                original_total += widths[i];
+            }
+
+            // 记住的列宽可能来自更大的屏幕或更低的 DPI：前四列总和超过列表宽度时
+            // 按比例缩到 70% 以内，剩下的留给"文件"列，避免底部一直挂着横向滚动条。
+            const int budget = std::max(scale(240), list_width * 7 / 10);
+            int used = original_total;
+            if (original_total > budget && original_total > 0)
+            {
+                used = 0;
+                for (int i = 0; i < COLUMN_COUNT - 1; ++i)
                 {
-                    ListView_SetColumnWidth(ui().list, i, ui().saved_state.columns[i]);
-                    used += ui().saved_state.columns[i];
+                    widths[i] = std::max(scale(48), widths[i] * budget / original_total);
+                    used += widths[i];
                 }
             }
+            for (int i = 0; i < COLUMN_COUNT - 1; ++i)
+            {
+                ListView_SetColumnWidth(ui().list, i, widths[i]);
+            }
+
             int files_width = list_width - used - scale(30);
             if (files_width < scale(120))
             {
@@ -123,6 +140,8 @@ namespace gui::detail
         ListView_SetColumnWidth(ui().list, COL_USER, user_width);
         ListView_SetColumnWidth(ui().list, COL_KIND, kind_width);
         ListView_SetColumnWidth(ui().list, COL_FILES, files_width);
+        // 默认列宽只应用一次：之后用户自己拖过的列宽要保留，不能被每次 WM_SIZE 覆盖。
+        ui().columns_restored = true;
     }
 
     int scale(int value)

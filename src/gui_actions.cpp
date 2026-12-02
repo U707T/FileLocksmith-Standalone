@@ -2,6 +2,103 @@
 
 namespace gui::detail
 {
+    namespace
+    {
+        std::vector<std::wstring> existing_only(const std::vector<std::wstring>& paths)
+        {
+            std::vector<std::wstring> present;
+            for (const auto& path : paths)
+            {
+                if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES)
+                {
+                    present.push_back(path);
+                }
+            }
+            return present;
+        }
+
+        std::wstring describe_failures(const std::vector<DeleteFailure>& failures, size_t max_shown)
+        {
+            std::wstring text;
+            size_t shown = 0;
+            for (const auto& failure : failures)
+            {
+                if (shown >= max_shown)
+                {
+                    text += L"  …还有 " + std::to_wstring(failures.size() - shown) + L" 个\n";
+                    break;
+                }
+                text += L"  " + failure.path + L"：" + failure.message + L"\n";
+                ++shown;
+            }
+            return text;
+        }
+
+        std::wstring handle_kind_text(DWORD pid)
+        {
+            int count = 0;
+            for (const auto& handle : ui().handles)
+            {
+                if (handle.pid == pid)
+                {
+                    ++count;
+                }
+            }
+            return count > 0 ? L"句柄 ×" + std::to_wstring(count) : L"模块映射";
+        }
+
+        // 删除动作结束后刷新模型：把"已经删掉的"和"已经安排重启后删除的"从检查列表里移除，
+        // 剩下的（失败还在的）继续保留并重扫。action_note 会由重扫完成消息合并进状态栏。
+        void refresh_after_delete(const std::vector<std::wstring>& handled)
+        {
+            auto& list = ui().paths;
+            list.erase(std::remove_if(list.begin(), list.end(), [&](const std::wstring& path) {
+                           if (std::find(handled.begin(), handled.end(), path) != handled.end())
+                           {
+                               return true;
+                           }
+                           // 不在 handled 里但文件已经不存在的（并发删除 / 别的程序删了）也移除
+                           return GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
+                       }),
+                       list.end());
+            ++ui().input_generation;
+            rebuild_app_targets();
+            update_header();
+
+            if (list.empty())
+            {
+                ui().results.clear();
+                ui().handles.clear();
+                ui().handles_query_ok = false;
+                ui().processes_query_ok = false;
+                ui().result_valid = false;
+                fill_list();
+                update_button_states();
+                update_menu_state();
+                // 没有重扫就不会有完成消息来合并 action_note：直接显示。
+                if (!ui().action_note.empty())
+                {
+                    set_status(ui().action_note);
+                    ui().action_note.clear();
+                }
+            }
+            else
+            {
+                start_search();
+            }
+        }
+
+        bool operation_still_current(uint64_t generation, const wchar_t* action)
+        {
+            if (generation == ui().input_generation)
+            {
+                return true;
+            }
+            set_status(std::wstring(action) + L"：检查内容已经变了（有新路径加入），请重新检查后再操作。");
+            return false;
+        }
+    }
+
     void kill_selected()
     {
         if (!ensure_result_action(L"结束进程"))
@@ -16,45 +113,79 @@ namespace gui::detail
             return;
         }
 
-        std::wstring list;
-        for (size_t i = 0; i < rows.size() && i < 8; ++i)
+        // 快照：确认框打开期间如果收到的新的扫描结果/新的拖入，按快照执行而不是按行号
+        std::vector<ProcessResult> targets;
+        for (int row : rows)
         {
-            const auto* process = result_at(rows[i]);
-            if (process != nullptr)
+            if (const auto* process = result_at(row))
             {
-                list += L"  " + process->name + L" (PID " + std::to_wstring(process->pid) + L")\n";
+                targets.push_back(*process);
             }
         }
-        if (rows.size() > 8)
+        if (targets.empty())
         {
-            list += L"  …还有 " + std::to_wstring(rows.size() - 8) + L" 个\n";
+            set_status(L"选中的行已经没有对应的进程了，请重新检查。");
+            return;
         }
 
-        const std::wstring question = L"确定要结束下面 " + std::to_wstring(rows.size()) + L" 个进程吗？\n\n" + list +
+        std::wstring list;
+        for (size_t i = 0; i < targets.size() && i < 8; ++i)
+        {
+            list += L"  " + targets[i].name + L" (PID " + std::to_wstring(targets[i].pid) + L")\n";
+        }
+        if (targets.size() > 8)
+        {
+            list += L"  …还有 " + std::to_wstring(targets.size() - 8) + L" 个\n";
+        }
+
+        const std::wstring question = L"确定要结束下面 " + std::to_wstring(targets.size()) + L" 个进程吗？\n\n" + list +
                                       L"\n进程里的未保存数据会丢失。";
+        const uint64_t generation = ui().input_generation;
         if (MessageBoxW(ui().window, question.c_str(), L"结束进程", MB_YESNO | MB_ICONWARNING) != IDYES)
         {
             return;
         }
-
-        int failed = 0;
-        for (int row : rows)
+        if (!operation_still_current(generation, L"结束进程"))
         {
-            const auto* process = result_at(row);
-            if (process == nullptr || !app::terminate_process(process->pid))
+            return;
+        }
+
+        size_t killed = 0;
+        size_t skipped = 0;
+        size_t failed = 0;
+        std::wstring reasons;
+        for (const auto& process : targets)
+        {
+            std::wstring reason;
+            switch (app::terminate_process_checked(process.pid, process.image_path, process.create_time, reason))
             {
+            case app::TerminateResult::ok:
+                ++killed;
+                break;
+            case app::TerminateResult::skipped:
+                ++skipped;
+                break;
+            case app::TerminateResult::failed:
                 ++failed;
+                if (reasons.size() < 400)
+                {
+                    reasons += L"  " + process.name + L" (PID " + std::to_wstring(process.pid) + L")：" + reason + L"\n";
+                }
+                break;
             }
         }
 
-        if (failed == 0)
+        std::wstring note = L"已结束 " + std::to_wstring(killed) + L" 个进程";
+        if (skipped > 0)
         {
-            set_status(L"已结束 " + std::to_wstring(rows.size()) + L" 个进程，正在重新检查…");
+            note += L"，" + std::to_wstring(skipped) + L" 个已退出（跳过）";
         }
-        else
+        if (failed > 0)
         {
-            set_status(L"有 " + std::to_wstring(failed) + L" 个进程无法结束（权限不足），可在「工具」菜单里选「以管理员身份重启」。");
+            note += L"，" + std::to_wstring(failed) + L" 个无法结束：" + reasons;
         }
+        note += L"；";
+        ui().action_note = note;
         start_search();
     }
 
@@ -70,30 +201,44 @@ namespace gui::detail
             return;
         }
 
-        std::wstring question = L"确定要结束全部 " + std::to_wstring(ui().results.size()) + L" 个进程吗？\n\n"
+        std::vector<ProcessResult> targets = ui().results;   // 快照
+        std::wstring question = L"确定要结束全部 " + std::to_wstring(targets.size()) + L" 个进程吗？\n\n"
                                 L"进程里的未保存数据会丢失。";
+        const uint64_t generation = ui().input_generation;
         if (MessageBoxW(ui().window, question.c_str(), L"结束全部进程", MB_YESNO | MB_ICONWARNING) != IDYES)
         {
             return;
         }
-
-        int failed = 0;
-        for (const auto& process : ui().results)
+        if (!operation_still_current(generation, L"结束全部进程"))
         {
-            if (!app::terminate_process(process.pid))
+            return;
+        }
+
+        size_t killed = 0;
+        size_t skipped = 0;
+        size_t failed = 0;
+        for (const auto& process : targets)
+        {
+            std::wstring reason;
+            switch (app::terminate_process_checked(process.pid, process.image_path, process.create_time, reason))
             {
-                ++failed;
+            case app::TerminateResult::ok: ++killed; break;
+            case app::TerminateResult::skipped: ++skipped; break;
+            case app::TerminateResult::failed: ++failed; break;
             }
         }
 
-        if (failed == 0)
+        std::wstring note = L"已结束 " + std::to_wstring(killed) + L" 个进程";
+        if (skipped > 0)
         {
-            set_status(L"已结束全部进程，正在重新检查…");
+            note += L"，" + std::to_wstring(skipped) + L" 个已退出（跳过）";
         }
-        else
+        if (failed > 0)
         {
-            set_status(L"有 " + std::to_wstring(failed) + L" 个进程无法结束（权限不足），可在「工具」菜单里选「以管理员身份重启」。");
+            note += L"，" + std::to_wstring(failed) + L" 个无法结束（权限不足，可在「工具」菜单里以管理员身份重启）";
         }
+        note += L"；";
+        ui().action_note = note;
         start_search();
     }
 
@@ -147,80 +292,74 @@ namespace gui::detail
                                 L"⚠ 这相当于“不结束程序就直接拔掉 U 盘”：持有该句柄的程序之后可能报错、\n"
                                 L"   显示异常甚至崩溃，未保存的数据也可能丢失。\n\n"
                                 L"请先保存工作；能结束进程时优先用“结束进程”。\n\n确定继续吗？";
+        const uint64_t generation = ui().input_generation;
         if (MessageBoxW(ui().window, question.c_str(), L"强制解除占用", MB_YESNO | MB_ICONWARNING) != IDYES)
+        {
+            return;
+        }
+        if (!operation_still_current(generation, L"强制解除占用"))
         {
             return;
         }
 
         std::vector<std::wstring> failures;
-        const auto closed = release_handles(targets, failures);
+        size_t skipped = 0;
+        const auto closed = release_handles(targets, failures, &skipped);
 
-        std::wstring status = L"已强制关闭 " + std::to_wstring(closed) + L"/" + std::to_wstring(targets.size()) + L" 个句柄";
+        std::wstring note = L"已强制关闭 " + std::to_wstring(closed) + L"/" + std::to_wstring(targets.size()) + L" 个句柄";
+        if (skipped > 0)
+        {
+            note += L"（" + std::to_wstring(skipped) + L" 个已失效/已被复用，跳过）";
+        }
         if (!failures.empty())
         {
-            status += L"（" + std::to_wstring(failures.size()) + L" 个失败，多半是权限不足）";
+            note += L"（" + std::to_wstring(failures.size()) + L" 个失败，多半是权限不足）";
         }
-        status += L"，正在重新检查…";
-        set_status(status);
+        note += L"；";
+        ui().action_note = note;
+
+        // 关过句柄之后这批数值一律作废：重扫会重新采集，期间不允许再拿旧值操作。
+        ui().handles.clear();
+        ui().handles_query_ok = false;
+        ui().result_valid = false;
+        update_button_states();
+        update_menu_state();
         start_search();
     }
 
-    void finish_delete()
+    void run_delete(const std::vector<std::wstring>& requested, bool already_released_handles)
     {
-        std::vector<std::wstring> remaining;
-        for (const auto& path : ui().paths)
+        const std::vector<std::wstring> present = existing_only(requested);
+        if (present.empty())
         {
-            if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES)
-            {
-                remaining.push_back(path);
-            }
-        }
-
-        const size_t deleted = ui().paths.size() - remaining.size();
-        if (remaining != ui().paths)
-        {
-            ++ui().input_generation;
-        }
-        ui().paths = remaining;
-        rebuild_app_targets();
-
-        if (deleted > 0)
-        {
-            set_status(L"已删除 " + std::to_wstring(deleted) + L" 个路径"
-                       + (remaining.empty() ? L"。" : L"，还有 " + std::to_wstring(remaining.size()) + L" 个没删掉。"));
-        }
-
-        update_header();
-        if (ui().paths.empty())
-        {
-            ui().results.clear();
-            ui().handles.clear();
-            ui().handles_query_ok = false;
-            ui().processes_query_ok = false;
-            ui().result_valid = false;
-            fill_list();
-            update_menu_state();
-        }
-        else
-        {
-            start_search();
-        }
-    }
-
-    void run_delete(bool already_released_handles)
-    {
-        std::vector<std::wstring> targets = ui().paths;
-        std::wstring error;
-        int code = 0;
-
-        if (delete_paths(targets, error, &code))
-        {
-            finish_delete();
+            ui().action_note = L"这些路径已经不存在；";
+            refresh_after_delete(requested);
             return;
         }
 
-        const bool lock_like = is_file_locked_error(code);
-        if (!already_released_handles && lock_like && !ui().handles.empty())
+        DeleteReport report = delete_paths_report(present);
+
+        std::vector<std::wstring> locked;
+        std::vector<DeleteFailure> other;
+        for (const auto& failure : report.failures)
+        {
+            if (!is_path_present(failure.path))
+            {
+                continue;   // 已经不在了：当作完成
+            }
+            // 共享冲突，或者"以 DELETE 权限试打开"确实撞上别人的占用，都算"被占用"。
+            // 后者用来兜住 SHFileOperation 把"被占用"报成"拒绝访问"的情况。
+            if (is_file_locked_error(failure.code) || probe_delete_blocked_by_holder(failure.path))
+            {
+                locked.push_back(failure.path);
+            }
+            else
+            {
+                other.push_back(failure);
+            }
+        }
+
+        if (!locked.empty() && !already_released_handles && !ui().handles.empty())
         {
             // 第 2 道确认：强制关别人的句柄会影响别的程序，不能替用户点头
             std::wstring holders;
@@ -236,8 +375,9 @@ namespace gui::detail
                 ++shown;
             }
 
+            const std::wstring reason = report.failures.empty() ? L"文件正被占用" : report.failures.front().message;
             const std::wstring question =
-                L"删除失败：" + error + L"\n\n"
+                L"删除失败：" + reason + L"\n\n"
                 L"要强制关闭占用者的文件句柄后再删一次吗？\n\n"
                 L"将关闭 " + std::to_wstring(ui().handles.size()) + L" 个句柄，涉及下面这些进程：\n" + holders +
                 L"\n⚠ 风险：这相当于不结束程序就直接拔 U 盘 —— 它们之后可能报错、崩溃，\n"
@@ -246,51 +386,113 @@ namespace gui::detail
 
             if (MessageBoxW(ui().window, question.c_str(), L"删除文件 — 需要强制解除占用", MB_YESNO | MB_ICONEXCLAMATION) != IDYES)
             {
-                set_status(L"已取消删除（文件仍被占用）：" + error);
+                // 第一轮可能已经删掉了别的路径：取消也要把那些从检查列表里移除。
+                ui().action_note = L"已取消删除（文件仍被占用）：" + reason + L"；";
+                refresh_after_delete(requested);
                 return;
             }
 
-            std::vector<std::wstring> failures;
-            const auto closed = release_handles(ui().handles, failures);
-            set_status(L"已强制关闭 " + std::to_wstring(closed) + L" 个句柄，正在重试删除…");
-            run_delete(true);
+            std::vector<std::wstring> release_failures;
+            size_t skipped = 0;
+            const auto closed = release_handles(ui().handles, release_failures, &skipped);
+
+            // 关过的句柄值一律作废：重试失败、取消重启删除之后都不能再拿它们操作。
+            ui().handles.clear();
+            ui().handles_query_ok = false;
+            ui().result_valid = false;
+            update_button_states();
+            update_menu_state();
+
+            std::vector<std::wstring> retry;
+            for (const auto& path : locked)
+            {
+                if (is_path_present(path))
+                {
+                    retry.push_back(path);
+                }
+            }
+            const DeleteReport retried = retry.empty() ? DeleteReport{} : delete_paths_report(retry);
+            report.done.insert(report.done.end(), retried.done.begin(), retried.done.end());
+            report.failures = retried.failures;
+            for (const auto& failure : other)
+            {
+                report.failures.push_back(failure);
+            }
+
+            ui().action_note = L"已强制关闭 " + std::to_wstring(closed) + L" 个句柄" +
+                               (skipped > 0 ? L"（" + std::to_wstring(skipped) + L" 个已失效/已被复用，跳过）" : L"") + L"；";
+        }
+        else if (!other.empty() && locked.empty())
+        {
+            // 权限/属性类失败：强制关句柄不会有任何用，不要引导用户做破坏性动作。
+            ui().action_note = L"删除失败：" + other.front().message +
+                               L"（这不是“被占用”能解决的问题：可能是权限 / 只读属性 / 文件被当成 DLL 映射；"
+                               L"可试「以管理员身份重启」或检查文件属性）；";
+            refresh_after_delete(requested);
             return;
         }
 
-        // 第 3 道确认：这一步不可还原，措辞要更重
+        if (report.ok())
+        {
+            ui().action_note += L"已删除 " + std::to_wstring(report.done.size()) + L" 个路径；";
+            refresh_after_delete(requested);
+            return;
+        }
+
+        // 第 3 道确认：重启后删除（只处理仍然存在的失败路径）
+        std::vector<std::wstring> leftovers;
+        for (const auto& failure : report.failures)
+        {
+            if (is_path_present(failure.path))
+            {
+                leftovers.push_back(failure.path);
+            }
+        }
+        if (leftovers.empty())
+        {
+            ui().action_note += L"已删除 " + std::to_wstring(report.done.size()) + L" 个路径；";
+            refresh_after_delete(requested);
+            return;
+        }
+
+        const std::wstring reason = report.failures.empty() ? L"未知原因" : report.failures.front().message;
         const std::wstring question =
-            L"删除失败：" + error + L"\n\n"
+            L"删除失败：" + reason + L"\n\n"
             L"要不要安排「重启后删除」？\n\n"
             L"• 会写进系统的 PendingFileRenameOperations，重启时自动删除\n"
             L"• 不进回收站 —— 删掉就找不回来了\n"
-            L"• 需要管理员权限，而且重启之前文件仍然在";
+            L"• 需要管理员权限，而且重启之前文件仍然在\n\n"
+            L"将处理下面这些路径：\n" + describe_failures(report.failures, 8);
 
         if (MessageBoxW(ui().window, question.c_str(), L"删除文件 — 重启后删除（不可还原）", MB_YESNO | MB_ICONWARNING) != IDYES)
         {
-            set_status(L"删除已取消：" + error);
+            ui().action_note = L"删除已取消：" + reason + L"（已删除的路径不受影响）；";
+            refresh_after_delete(requested);
             return;
         }
 
-        std::wstring reboot_error;
-        if (delete_on_reboot(targets, reboot_error))
+        const DeleteReport scheduled = delete_on_reboot_report(leftovers);
+        std::vector<std::wstring> handled = report.done;
+        handled.insert(handled.end(), scheduled.done.begin(), scheduled.done.end());
+
+        std::wstring note = L"已安排 " + std::to_wstring(scheduled.done.size()) + L" 个路径在重启后删除";
+        if (!scheduled.failures.empty())
         {
-            set_status(L"已安排重启后删除（重启时生效）");
-            finish_delete();
+            note += L"，" + std::to_wstring(scheduled.failures.size()) + L" 个失败：" + describe_failures(scheduled.failures, 4);
         }
-        else
-        {
-            set_status(L"安排重启后删除失败：" + reboot_error);
-        }
+        note += L"；";
+        ui().action_note += note;
+        refresh_after_delete(handled);
     }
 
-    std::wstring describe_paths_for_dialog()
+    std::wstring describe_paths_for_dialog(const std::vector<std::wstring>& paths)
     {
         constexpr size_t max_shown = 10;
         std::wstring text;
-        const size_t count = std::min(ui().paths.size(), max_shown);
+        const size_t count = std::min(paths.size(), max_shown);
         for (size_t i = 0; i < count; ++i)
         {
-            const auto& path = ui().paths[i];
+            const auto& path = paths[i];
             const DWORD attributes = GetFileAttributesW(path.c_str());
             const bool is_directory = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
             text += L"  " + path + L"\n";
@@ -299,9 +501,9 @@ namespace gui::detail
                 text += L"      ↑ 文件夹：里面的内容会一起删除\n";
             }
         }
-        if (ui().paths.size() > count)
+        if (paths.size() > count)
         {
-            text += L"  …以及另外 " + std::to_wstring(ui().paths.size() - count) + L" 个路径\n";
+            text += L"  …以及另外 " + std::to_wstring(paths.size() - count) + L" 个路径\n";
         }
         return text;
     }
@@ -313,20 +515,27 @@ namespace gui::detail
             return;
         }
 
+        const std::vector<std::wstring> requested = ui().paths;   // 快照：确认后按它删除
+
         const std::wstring question =
-            L"确定要删除下面 " + std::to_wstring(ui().paths.size()) + L" 个路径吗？\n\n" +
-            describe_paths_for_dialog() +
+            L"确定要删除下面 " + std::to_wstring(requested.size()) + L" 个路径吗？\n\n" +
+            describe_paths_for_dialog(requested) +
             L"\n删除后它们会进入回收站，可以从回收站还原。\n"
             L"（如果该驱动器禁用了回收站，则会变成永久删除）\n\n"
             L"若文件正被程序占用，下一步会单独问你一次 —— 那一步才会去动别人的句柄。";
 
+        const uint64_t generation = ui().input_generation;
         if (MessageBoxW(ui().window, question.c_str(), L"删除文件 — 确认删除", MB_YESNO | MB_ICONWARNING) != IDYES)
         {
             set_status(L"已取消删除。");
             return;
         }
+        if (!operation_still_current(generation, L"删除文件"))
+        {
+            return;
+        }
 
-        run_delete(false);
+        run_delete(requested, false);
     }
 
     void open_file_location()
@@ -391,7 +600,7 @@ namespace gui::detail
             else
             {
                 text += process->name + L"\t" + std::to_wstring(process->pid) + L"\t" + process->user + L"\t" +
-                        join(process->files, L"; ");
+                        handle_kind_text(process->pid) + L"\t" + join(process->files, L"; ");
             }
         }
 
@@ -401,17 +610,24 @@ namespace gui::detail
             return;
         }
 
-        copy_to_clipboard(text);
-        set_status(L"已复制 " + std::to_wstring(rows.size()) + L" 行到剪贴板。");
+        if (copy_to_clipboard(text))
+        {
+            set_status(L"已复制 " + std::to_wstring(rows.size()) + L" 行到剪贴板。");
+        }
+        else
+        {
+            set_status(L"复制失败：剪贴板正被其它程序占用，请稍后重试。");
+        }
     }
 
-    void copy_to_clipboard(const std::wstring& text)
+    bool copy_to_clipboard(const std::wstring& text)
     {
         if (text.empty() || !OpenClipboard(ui().window))
         {
-            return;
+            return false;
         }
 
+        bool ok = false;
         EmptyClipboard();
         const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
         if (HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes))
@@ -420,7 +636,12 @@ namespace gui::detail
             {
                 memcpy(target, text.c_str(), bytes);
                 GlobalUnlock(memory);
-                SetClipboardData(CF_UNICODETEXT, memory);   // 成功后所有权归系统
+                // 成功后所有权归系统
+                ok = SetClipboardData(CF_UNICODETEXT, memory) != nullptr;
+                if (!ok)
+                {
+                    GlobalFree(memory);
+                }
             }
             else
             {
@@ -428,6 +649,7 @@ namespace gui::detail
             }
         }
         CloseClipboard();
+        return ok;
     }
 
     void show_list_menu()

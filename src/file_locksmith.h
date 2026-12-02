@@ -9,7 +9,7 @@ struct LockedHandle
     DWORD pid = 0;
     ULONG_PTR handle = 0;
     std::wstring path;         // 归一化后的用户路径
-    std::wstring kernel_name;  // 内核路径（\Device\...）
+    std::wstring kernel_name;  // 内核路径（\Device\...）：关句柄前用它复核对象还是不是扫描时那个
 };
 
 struct LocksmithResult
@@ -40,8 +40,12 @@ std::vector<ProcessResult> find_processes_recursive(const std::vector<std::wstri
 // 的同时关掉源句柄，于是文件锁被释放。需要对该进程有 PROCESS_DUP_HANDLE 权限。
 // 代价：目标进程里那个句柄会变成悬空值，它下次使用该句柄时可能出错甚至崩溃。
 //
-// 返回成功关闭的句柄数；failures 里是每个失败的原因。
-size_t release_handles(const std::vector<LockedHandle>& handles, std::vector<std::wstring>& failures);
+// 关闭之前会复核句柄仍然指向扫描时的那个对象：句柄数值可能已经被目标进程关闭、
+// 再被系统复用给别的对象，直接按数值关会关错东西（因此 skipped 单独计数）。
+//
+// 返回成功关闭的句柄数；failures 里是每个失败的原因；skipped（可空）是
+// "句柄已失效/已被复用，因此没有关闭"的条数 —— 这些不算失败。
+size_t release_handles(const std::vector<LockedHandle>& handles, std::vector<std::wstring>& failures, size_t* skipped = nullptr);
 
 // 把一个 exe 路径展开成"这个程序的所有进程"：镜像路径匹配的进程，
 // include_children=true 时再加上它们的子进程、孙进程……
@@ -50,12 +54,46 @@ std::vector<ProcessResult> find_application_processes(const std::wstring& execut
 // 把 extra 里的进程合并进 into（按 PID 去重，files 取并集）
 void merge_process_results(std::vector<ProcessResult>& into, const std::vector<ProcessResult>& extra);
 
-// 删除路径（进回收站，可撤销）。部分失败时返回 false 并给出原因。
+// ---- 删除 ----------------------------------------------------------------
+struct DeleteFailure
+{
+    std::wstring path;
+    int code = 0;
+    std::wstring message;
+};
+
+struct DeleteReport
+{
+    std::vector<std::wstring> done;   // 已经删掉 / 已经安排重启后删除的路径
+    std::vector<DeleteFailure> failures;
+    bool ok() const { return failures.empty(); }
+};
+
+// 逐条删除（进回收站）：每个路径单独调用 SHFileOperation，一条失败不会让
+// 整批中止。返回"实际删掉的"和"每条失败的原因"。
+//
+// 之所以必须逐条：SHFileOperation 的语义是"列表里有一条无效路径就整单失败"，
+// 而"先删掉一部分、剩下被占用"正是本工具最常见的场景 —— 用同一份列表重试会
+// 一直报 ERROR_FILE_NOT_FOUND，剩下的文件再也删不掉。
+DeleteReport delete_paths_report(const std::vector<std::wstring>& paths);
+
+// 兼容接口：全部成功才返回 true；error / error_code 取第一条失败。
 bool delete_paths(const std::vector<std::wstring>& paths, std::wstring& error, int* error_code = nullptr);
 
-// 删除失败的错误码是不是"被占用"这一类（调用方据此决定要不要强制关句柄/重试）
+// 删除失败的错误码属于哪一类。只有 ERROR_SHARING_VIOLATION 才算"真的被占用"
+// （强制关句柄可能有用）；权限/属性问题（拒绝访问、只读、被当成 DLL 映射）
+// 去关别人的句柄没有任何用，不该引导用户做破坏性操作。
 bool is_file_locked_error(int code);
+bool is_permission_error(int code);
 
-// 安排"重启后删除"（不进回收站；需要管理员权限）
+// 以 DELETE 权限试打开一次，判断"删除被占用挡住"还是"被权限挡住"：
+//   *ERROR_SHARING_VIOLATION = 真的有进程占用（强制解锁可能有用）
+//   *ERROR_ACCESS_DENIED     = 权限/映射导致（强制解锁没用，只能提权/结束进程）
+// 返回 true 表示确实被占用。
+bool probe_delete_blocked_by_holder(const std::wstring& path, int* error_code = nullptr);
+
+bool is_path_present(const std::wstring& path);
+
+// 安排"重启后删除"（不进回收站；需要管理员权限）。逐条安排，一条失败不中止其余。
+DeleteReport delete_on_reboot_report(const std::vector<std::wstring>& paths);
 bool delete_on_reboot(const std::vector<std::wstring>& paths, std::wstring& error);
-

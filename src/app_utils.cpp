@@ -308,6 +308,79 @@ namespace app
         return result;
     }
 
+    TerminateResult terminate_process_checked(DWORD pid, const std::wstring& image_path, long long create_time, std::wstring& reason)
+    {
+        reason.clear();
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pid);
+        if (process == nullptr)
+        {
+            const DWORD code = GetLastError();
+            if (code == ERROR_INVALID_PARAMETER)
+            {
+                reason = L"进程已退出或 PID 已被复用";
+                return TerminateResult::skipped;
+            }
+            reason = L"无法打开进程 (错误码 " + std::to_wstring(code) + L")，可能需要管理员权限";
+            return TerminateResult::failed;
+        }
+
+        // 身份校验：镜像路径 + 创建时间。宁可少杀一个，也不要杀错一个。
+        bool same_process = true;
+        if (!image_path.empty())
+        {
+            std::vector<wchar_t> buffer(MAX_PATH * 2, L'\0');
+            DWORD length = static_cast<DWORD>(buffer.size());
+            if (QueryFullProcessImageNameW(process, 0, buffer.data(), &length) == 0)
+            {
+                same_process = false;
+            }
+            else if (_wcsicmp(buffer.data(), image_path.c_str()) != 0)
+            {
+                same_process = false;
+            }
+        }
+        if (same_process && create_time != 0)
+        {
+            FILETIME creation{}, exit_time{}, kernel_time{}, user_time{};
+            if (GetProcessTimes(process, &creation, &exit_time, &kernel_time, &user_time))
+            {
+                const long long actual = (static_cast<long long>(creation.dwHighDateTime) << 32) | creation.dwLowDateTime;
+                if (actual != create_time)
+                {
+                    same_process = false;
+                }
+            }
+            else
+            {
+                same_process = false;
+            }
+        }
+
+        if (!same_process)
+        {
+            CloseHandle(process);
+            reason = L"进程已退出或 PID 已被复用（镜像/创建时间不一致，已跳过）";
+            return TerminateResult::skipped;
+        }
+
+        const bool terminated = TerminateProcess(process, 0) != 0;
+        const DWORD code = GetLastError();
+        CloseHandle(process);
+        if (!terminated)
+        {
+            if (code == ERROR_ACCESS_DENIED)
+            {
+                reason = L"权限不足（可能需要以管理员身份运行）";
+            }
+            else
+            {
+                reason = L"结束失败 (错误码 " + std::to_wstring(code) + L")";
+            }
+            return TerminateResult::failed;
+        }
+        return TerminateResult::ok;
+    }
+
     std::wstring executable_path()
     {
         std::wstring buffer(MAX_PATH, L'\0');

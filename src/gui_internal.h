@@ -130,6 +130,9 @@ namespace gui::detail
         uint64_t next_job_id = 0;
         uint64_t active_job_id = 0;
         bool result_valid = false;    // results/handles 是否对应当前 input_generation
+        // 破坏性动作的结果说明（"已结束 N 个进程"…）。动作之后紧接着就会重扫，
+        // 重扫的"正在扫描…"会覆盖状态栏，所以先攒在这里，等扫描完成再一起显示。
+        std::wstring action_note;
         bool closing = false;
         std::atomic<bool> worker_running { false };   // worker 或其完成消息尚未被主线程消费
         std::thread worker;
@@ -178,15 +181,14 @@ namespace gui::detail
         return reinterpret_cast<HMENU>(static_cast<INT_PTR>(id));
     }
     void copy_selected(bool exe_path, bool pid_only, bool whole_row);
-    void copy_to_clipboard(const std::wstring& text);
+    bool copy_to_clipboard(const std::wstring& text);
     HFONT create_ui_font(UINT dpi, LONG weight = FW_NORMAL);
     void delete_checked_paths();
-    std::wstring describe_paths_for_dialog();
+    std::wstring describe_paths_for_dialog(const std::vector<std::wstring>& paths);
     LRESULT CALLBACK drop_subclass_proc(HWND hwnd, UINT message, WPARAM w_param, LPARAM l_param, UINT_PTR subclass_id, DWORD_PTR ref_data);
     void allow_unelevated_drop(HWND wnd);
     void fill_list();
     HWND find_other_instance();
-    void finish_delete();
     void force_unlock();
     int icon_index_for(const std::wstring& path);
     void init_icons();
@@ -200,7 +202,7 @@ namespace gui::detail
     void resize_columns(int list_width);
     void restart_elevated();
     const ProcessResult* result_at(int row);
-    void run_delete(bool already_released_handles);
+    void run_delete(const std::vector<std::wstring>& requested, bool already_released_handles);
     std::vector<int> selected_rows();
     bool send_paths_to_instance(HWND target, const std::vector<std::wstring>& paths);
     void set_busy(bool busy);
