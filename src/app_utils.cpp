@@ -2,6 +2,8 @@
 // Portions derived from Microsoft PowerToys (MIT License, (c) Microsoft Corporation).
 #include "app_utils.h"
 
+#include <cwctype>
+
 namespace app
 {
     namespace
@@ -311,6 +313,13 @@ namespace app
     TerminateResult terminate_process_checked(DWORD pid, const std::wstring& image_path, long long create_time, std::wstring& reason)
     {
         reason.clear();
+        // 关键进程保护必须在 OpenProcess 之前：管理员模式下这些进程是打得开的，
+        // 一旦 TerminateProcess 成功就是蓝屏 / 立即注销 / 桌面会话崩溃。
+        if (is_protected_process(pid, image_path))
+        {
+            reason = L"系统关键进程，已跳过（结束它会导致蓝屏或强制注销）";
+            return TerminateResult::skipped;
+        }
         HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pid);
         if (process == nullptr)
         {
@@ -379,6 +388,50 @@ namespace app
             return TerminateResult::failed;
         }
         return TerminateResult::ok;
+    }
+
+    bool is_protected_process(DWORD pid, const std::wstring& image_path)
+    {
+        // PID 0/4（Idle/System）与当前进程本身：杀它们要么必然失败，要么把自己干掉。
+        if (pid == 0 || pid == 4)
+        {
+            return true;
+        }
+        if (pid == GetCurrentProcessId())
+        {
+            return true;
+        }
+
+        std::wstring name = image_path;
+        const size_t slash = name.find_last_of(L"\\/");
+        if (slash != std::wstring::npos)
+        {
+            name = name.substr(slash + 1);
+        }
+        if (name.empty())
+        {
+            return false;
+        }
+        for (auto& ch : name)
+        {
+            ch = static_cast<wchar_t>(towlower(ch));
+        }
+
+        // 这些进程被结束的后果：蓝屏 / 立即注销 / 桌面会话崩溃 / 网络栈中断。
+        static const wchar_t* const kProtected[] = {
+            L"system", L"smss.exe", L"csrss.exe", L"wininit.exe", L"winlogon.exe",
+            L"services.exe", L"lsass.exe", L"lsm.exe", L"svchost.exe", L"dwm.exe",
+            L"fontdrvhost.exe", L"audiodg.exe", L"spoolsv.exe", L"explorer.exe",
+            L"securityhealthservice.exe", L"msmpeng.exe", L"wudfhost.exe",
+        };
+        for (const wchar_t* candidate : kProtected)
+        {
+            if (name == candidate)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     std::wstring executable_path()

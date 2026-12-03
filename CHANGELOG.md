@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.5.1 (2026-12-03)
+
+**系统关键进程保护。** 2.5.0 修好了"杀错进程"的一半（PID 复用 + 镜像/创建时间复核），
+但漏了另一半：**管理员模式下本来就能结束 csrss / winlogon / lsass / services 这类进程**，
+一次误点（或 `--kill` 脚本跑错）就是蓝屏、强制注销、未保存工作全丢。
+
+### 修复
+
+- 新增 `is_protected_process()`：按 PID（0/4/自身）+ 镜像名（system、smss、csrss、
+  wininit、winlogon、services、lsass、svchost、dwm、fontdrvhost、audiodg、spoolsv、
+  explorer、MsMpEng、WUDFHost 等）判定。
+- `terminate_process_checked()` 在 `OpenProcess` **之前**就拦截，返回 `skipped` 并给出
+  原因（"系统关键进程，已跳过"）；GUI 的「结束进程 / 结束全部」与 CLI 的 `--kill`
+  走同一条路径，因此都被保护，且跳过数量会体现在汇总/JSON 里。
+
 ## 2.5.0 (2026-12-03)
 
 **全量审计后的修复版：删除/解锁/结束进程三条破坏性链路的安全与正确性、CLI 自动化契约、测试与发版链路。**

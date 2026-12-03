@@ -34,6 +34,10 @@ namespace app
         failed,    // 打不开/没有权限/结束失败
     };
     TerminateResult terminate_process_checked(DWORD pid, const std::wstring& image_path, long long create_time, std::wstring& reason);
+
+    // 系统关键进程保护：结束这些进程会让系统蓝屏 / 强制注销 / 丢失未保存工作。
+    // 管理员模式下本工具能 TerminateProcess 它们，所以必须在动作前拦住。
+    bool is_protected_process(DWORD pid, const std::wstring& image_path);
     std::wstring executable_path();
     std::wstring quote_arg(const std::wstring& arg);
     bool relaunch_elevated(const std::vector<std::wstring>& args);
