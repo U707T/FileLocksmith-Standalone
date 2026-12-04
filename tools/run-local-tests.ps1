@@ -497,6 +497,25 @@ try {
         else { Write-Ok '非管理员：失败原因进 JSON，退出码非 0' }
         Remove-Item -LiteralPath $rebootFile -Force -ErrorAction SilentlyContinue
     }
+
+    # --- 用例 16：只重定向 stderr（stdout 仍是控制台）时诊断信息不能丢 ---
+    #
+    # 旧实现按 stdout 一个结论同时套给两个流：stdout 是控制台 → 认为 stderr 也是控制台，
+    # 于是用 WriteConsoleW 往文件句柄写，ERROR_INVALID_HANDLE、警告全部静默消失。
+    Write-Case '用例 16 / 只重定向 stderr：诊断信息不能丢'
+    $errOnly = Join-Path $script:Work 'stderr-only.txt'
+    $missingForErr = Join-Path $script:Work 'not-there.txt'
+    Remove-Item -LiteralPath $errOnly -Force -ErrorAction SilentlyContinue
+    $argLine = (@($missingForErr, '--json', '--cli') | ForEach-Object { Quote-Arg $_ }) -join ' '
+    $p = Start-Process -FilePath $script:ExePath -ArgumentList $argLine -NoNewWindow -Wait -PassThru `
+        -RedirectStandardError $errOnly
+    $errText = Get-Content -LiteralPath $errOnly -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+    if ($null -eq $errText) { $errText = '' }
+    Write-Host "  stderr 文件内容: $($errText.Trim())"
+    if ($p.ExitCode -eq 0) { Write-Bad '打不开的路径应该返回非 0 退出码' }
+    elseif ($errText.Trim() -eq '') { Write-Bad 'stderr 被重定向后诊断信息全部丢失（WriteConsoleW 写文件句柄）' }
+    elseif ($errText -notmatch '打不开') { Write-Bad "stderr 里没有预期中文诊断（实际 '$($errText.Trim())'）" }
+    else { Write-Ok '只重定向 stderr 时中文诊断仍以 UTF-8 落盘' }
 }
 finally {
     Restore-Integration

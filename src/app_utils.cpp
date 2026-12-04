@@ -15,6 +15,33 @@ namespace app
         bool g_own_console = false;
         bool g_setup_done = false;
 
+        // 每个流单独探测：stdout 可能是文件、stderr 仍然是控制台（`--json > out.json`），
+        // 反过来也一样（`--json 2>err.txt`）。旧实现按 stdout 一个结论同时套给两个流，
+        // 结果诊断信息要么以 UTF-8 字节写进控制台（中文乱码），要么用 WriteConsoleW
+        // 写进文件句柄（ERROR_INVALID_HANDLE，警告全部静默丢失）。
+        void probe_stream(DWORD which, HANDLE& handle, bool& is_console)
+        {
+            handle = NULL;
+            is_console = false;
+            HANDLE h = GetStdHandle(which);
+            if (h == NULL || h == INVALID_HANDLE_VALUE)
+            {
+                return;
+            }
+            DWORD mode = 0;
+            if (GetConsoleMode(h, &mode))
+            {
+                handle = h;
+                is_console = true;
+                return;
+            }
+            if (GetFileType(h) != FILE_TYPE_UNKNOWN)
+            {
+                handle = h;
+                is_console = false;
+            }
+        }
+
         bool try_open_conout()
         {
             HANDLE h = CreateFileW(L"CONOUT$",
@@ -30,6 +57,12 @@ namespace app
             }
             g_out = h;
             g_out_is_console = true;
+            // 自己开出来的控制台只有一份句柄；stderr 复用同一个（两者都是控制台）。
+            if (g_err == NULL)
+            {
+                g_err = h;
+                g_err_is_console = true;
+            }
             return true;
         }
     }
@@ -42,27 +75,11 @@ namespace app
         }
         g_setup_done = true;
 
-        HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-        if (h != NULL && h != INVALID_HANDLE_VALUE)
+        probe_stream(STD_OUTPUT_HANDLE, g_out, g_out_is_console);
+        probe_stream(STD_ERROR_HANDLE, g_err, g_err_is_console);
+        if (g_out != NULL)
         {
-            DWORD mode = 0;
-            if (GetConsoleMode(h, &mode))
-            {
-                g_out = h;
-                g_out_is_console = true;
-                g_err = GetStdHandle(STD_ERROR_HANDLE);
-                g_err_is_console = true;
-                return true;
-            }
-            if (GetFileType(h) != FILE_TYPE_UNKNOWN)
-            {
-                // stdout is redirected to a file or pipe: keep it.
-                g_out = h;
-                g_out_is_console = false;
-                g_err = GetStdHandle(STD_ERROR_HANDLE);
-                g_err_is_console = false;
-                return true;
-            }
+            return true;
         }
 
         // GUI subsystem process started from a shell that does have a console.
@@ -107,7 +124,7 @@ namespace app
     {
         void write_to(HANDLE handle, bool is_console, const std::wstring& text)
         {
-            if (handle == NULL || text.empty())
+            if (handle == NULL || handle == INVALID_HANDLE_VALUE || text.empty())
             {
                 return;
             }

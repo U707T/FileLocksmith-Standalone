@@ -22,7 +22,7 @@
 | `FileLocksmith.exe report.docx --json` | JSON 输出（脚本友好，stdout 只有一行 JSON；错误信息一律走 stderr） |
 | `FileLocksmith.exe report.docx --unlock` | 强制解锁：关句柄，**不结束进程**（关闭前会复核句柄没被系统复用） |
 | `FileLocksmith.exe report.docx --kill` | 结束占用进程（结束前会核对 PID 的镜像路径与创建时间，避免 PID 复用杀错） |
-| `FileLocksmith.exe app.lnk --kill` | 结束该程序的整棵进程树（Chrome / VS Code 这种一主多子） |
+| `FileLocksmith.exe app.lnk --kill` | 结束该程序的**所有运行实例**及其子进程（Chrome / VS Code 这种一主多子；同名 exe 的其它实例也会一起结束） |
 | `FileLocksmith.exe report.docx --delete` | 删除（进回收站；被占用时先单独确认再解锁） |
 | `FileLocksmith.exe report.docx --delete --no-unlock` | 同上，但绝不自动去关占用者的句柄 |
 | `FileLocksmith.exe --register` | 添加资源管理器右键菜单（HKCU，不需要管理员） |
@@ -41,7 +41,8 @@
   句柄数值被系统复用/已失效的会被跳过而不是误关）；
 - `删除文件`：最多三道确认（删除 → 强制关句柄 → 重启后删除），被占用的文件也能删；
   **多条路径逐条删除**：一条失败不会中止其余路径，删完之后重试也只处理仍然存在的文件；
-- 拖入 `.lnk` / `.exe`：展开整棵进程树，一键全部结束；
+- 拖入 `.lnk` / `.exe`：展开该程序的**所有运行实例**及其子进程，一键全部结束（`.lnk` 的启动参数
+  不参与匹配，所以同名 exe 的多个实例会一起结束；列表里用 PID 区分）；
 - 右键菜单 +「发送到」入口；**管理员模式下拖放同样可用**（2.0.4 起）；
 - 破坏性动作的结果（结束了几个 / 关了几个句柄 / 删了几个）会显示在状态栏，不会被紧接着的重扫状态覆盖；
 - 记住窗口位置/大小与列宽；保存的位置如果落在已拔掉的显示器上会自动回到默认位置；

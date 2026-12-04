@@ -33,7 +33,8 @@ namespace gui::detail
 
         void resolve_app_target_for_path(const std::wstring& path)
         {
-            // 快捷方式：解析出目标程序，按"这个程序的所有进程"处理。
+            // 快捷方式：解析出目标程序，按"这个程序的所有运行实例（含子进程）"处理。
+            // .lnk 不记录进程归属，同名 exe 的其它实例也会被列出 —— 结果里用 PID 区分。
             if (shell_integration::is_shortcut(path))
             {
                 std::wstring target;
@@ -41,6 +42,10 @@ namespace gui::detail
                 if (shell_integration::resolve_shortcut(path, target, arguments))
                 {
                     add_app_target(target);
+                    if (!arguments.empty() && ui().status != nullptr)
+                    {
+                        set_status(L"启动参数被忽略；按可执行文件匹配，该程序的所有运行实例都会被列出");
+                    }
                 }
                 else if (ui().status != nullptr)
                 {

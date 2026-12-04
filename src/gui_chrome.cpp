@@ -29,7 +29,7 @@ namespace gui::detail
         if (ui().paths.empty())
         {
             headline = L"拖入文件或文件夹开始检查";
-            subline = L"支持 .lnk / .exe（展开整棵进程树）；也可以按 Ctrl+O 选择文件";
+            subline = L"支持 .lnk / .exe（展开该程序的所有运行实例与子进程）；也可以按 Ctrl+O 选择文件";
         }
         else if (ui().paths.size() == 1)
         {

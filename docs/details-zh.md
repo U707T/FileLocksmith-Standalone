@@ -100,8 +100,10 @@ FileLocksmith-Standalone/
 
 ### 图形界面
 - 直接双击 `FileLocksmith.exe`；把文件/文件夹**拖进窗口**或**拖到 exe 图标上**；
-- **拖入应用快捷方式（.lnk）或 exe**：自动解析出目标程序，把它的**整棵进程树**（主进程 + 子进程 + 孙进程）
-  列出来，`全部结束` 一次收干净 —— 适合 Chrome / VS Code 这种一主多子的程序；
+- **拖入应用快捷方式（.lnk）或 exe**：自动解析出目标程序，把它的**所有运行实例及其子进程**
+  列出来，`全部结束` 一次收干净 —— 适合 Chrome / VS Code 这种一主多子的程序。
+  注意 `.lnk` 不记录"这次启动对应哪个实例"，启动参数也不参与匹配，所以**同名 exe 的多个实例会被
+  一起列出、一起结束**（列表里用 PID 区分）；
 - `删除文件` 按钮 —— **最多三道确认**：
   1. 确认删除：逐条列出路径（文件夹会标注"里面的内容会一起删除"），说明进回收站、
      以及"该驱动器禁用回收站时会变成永久删除"；
@@ -128,7 +130,7 @@ FileLocksmith-Standalone/
 FileLocksmith.exe report.docx               # 文本列出占用者
 FileLocksmith.exe report.docx --json        # JSON 输出（方便脚本处理；错误信息一律走 stderr）
 FileLocksmith.exe report.docx --unlock      # 强制解除占用（关句柄，不结束进程；关闭前会复核句柄）
-FileLocksmith.exe app.lnk --kill            # 拖动快捷方式：结束该程序的整棵进程树
+FileLocksmith.exe app.lnk --kill            # 拖动快捷方式：结束该程序的所有运行实例（含子进程）
 FileLocksmith.exe report.docx --delete      # 删除文件（进回收站；被占用时先解除占用再删）
 FileLocksmith.exe report.docx --delete --no-unlock  # 同上，但绝不自动去关占用者的句柄
 FileLocksmith.exe locked.sys --delete-reboot # 安排重启后删除（需要管理员）
@@ -378,7 +380,7 @@ Win11 的「发送到」在**一级菜单**里，比传统 verb 少点一步。
 7. `--json` + 未知选项：退出码非 0、stdout 为空、错误在 stderr；
 8. 右键菜单 4 处注册 / 移除（含 `%V` 与 `%1`、命令行指向被测 exe、退出码）；
 9. 「发送到」快捷方式创建（走 IShellLink COM）；
-10. 快捷方式 → 展开整棵进程树 → 全部结束（含子进程，并核对 PID 复用防护没有误杀）；
+10. 快捷方式 → 展开该程序的所有运行实例 → 全部结束（含子进程，并用 PID 区分同名实例，核对 PID 复用防护没有误杀）；
 11. **多路径删除**：一条成功一条被占用 → 用同一份列表重试必须能删掉剩下的（回归：已删除路径不能中止整批）；
 12. `--delete --json` 输出结构（`action/success/deleted/failed/failures`）；
 13. 目录 + `--unlock/--kill` 的 `--yes` 门禁；

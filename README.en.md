@@ -22,7 +22,7 @@ see what's holding a file, kill the process, force-unlock it, or delete it. ~550
 | `FileLocksmith.exe report.docx --json` | machine-readable output (stdout is exactly one JSON line; errors go to stderr) |
 | `FileLocksmith.exe report.docx --unlock` | force-unlock: close their handles, **do not kill the process** (each handle is re-checked first) |
 | `FileLocksmith.exe report.docx --kill` | kill the holding processes (image path + creation time are verified first, so a reused PID is never killed) |
-| `FileLocksmith.exe app.lnk --kill` | kill that app's whole process tree (the Chrome / VS Code case) |
+| `FileLocksmith.exe app.lnk --kill` | kill **all running instances** of that app plus their children (the Chrome / VS Code case; same-named exe instances are included) |
 | `FileLocksmith.exe report.docx --delete` | delete it (to the Recycle Bin; asks before force-closing handles) |
 | `FileLocksmith.exe report.docx --delete --no-unlock` | same, but never closes anyone else's handles |
 | `FileLocksmith.exe --register` | add an Explorer context-menu entry (HKCU, no admin needed) |
@@ -42,7 +42,8 @@ Everything else: `FileLocksmith.exe --help`.
   selection; every handle is re-checked before closing, reused/stale handle values are skipped);
 - `Delete`: up to three confirmations (delete → force-close handles → delete on reboot) — works on locked files;
   multiple paths are deleted **one by one**, so one failure no longer aborts the rest;
-- Drop a `.lnk` / `.exe`: expand the whole process tree and kill it in one go;
+- Drop a `.lnk` / `.exe`: expand **all running instances** of that app plus their children and kill them in one go
+  (a shortcut's launch arguments do not participate in matching, so same-named instances are included; rows carry the PID);
 - Explorer context menu + "Send to" entry; **drag & drop works in elevated mode too** (since 2.0.4);
 - Action results (how many processes killed / handles closed / paths deleted) stay visible in the status bar;
 - Remembers window position/size and column widths; a saved position on a now-missing monitor falls back to default;

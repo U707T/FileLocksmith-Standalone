@@ -501,7 +501,11 @@ int cli_main(const std::vector<std::wstring>& args)
         }
     };
 
-    // 快捷方式 / 可执行文件按"这个程序的所有进程（含子进程）"处理，其余按文件占用查
+    // 快捷方式 / 可执行文件按"这个程序的所有运行实例（含子进程）"处理，其余按文件占用查。
+    //
+    // 注意这里**不按实例区分**：.lnk 不记录"拖进来的那次启动对应哪个进程"，
+    // 所以同名 exe 的多个实例会一起被列出来、一起被结束。文档与确认框都必须这么写，
+    // 不能让用户以为是"只结束我拖进来的那一个"。
     std::vector<std::wstring> file_paths;
     std::vector<std::wstring> app_targets;
     for (const auto& path : paths)
@@ -513,6 +517,13 @@ int cli_main(const std::vector<std::wstring>& args)
             if (shell_integration::resolve_shortcut(path, target, arguments))
             {
                 note(L"快捷方式 " + path + L"\n  → 目标 " + target + L"\n");
+                if (!arguments.empty())
+                {
+                    // 匹配用的是镜像路径，启动参数无法参与匹配：带参数的启动器
+                    // （javaw -jar x.jar / game.exe -profile B）会连宿主进程的其它实例一起命中。
+                    note(L"  提示: 启动参数被忽略（" + arguments +
+                         L"）；按可执行文件匹配，该程序的所有运行实例都会被列出。\n");
+                }
                 app_targets.push_back(target);
             }
             else
@@ -531,9 +542,9 @@ int cli_main(const std::vector<std::wstring>& args)
         }
     }
 
-    // 一次完整查询 = 文件占用 + 快捷方式/exe 展开出的整棵进程树。
+    // 一次完整查询 = 文件占用 + 快捷方式/exe 展开出的"该程序所有运行实例及子进程"。
     // --unlock / --kill 之后刷新结果也走这里：之前刷新只拿原始 paths 重查（里面混着
-    // .lnk / .exe），展开出来的进程树整块丢失，输出会变成误导性的"没有找到占用"。
+    // .lnk / .exe），展开出来的进程整块丢失，输出会变成误导性的"没有找到占用"。
     auto query_locks = [&](bool include_modules, bool verbose) {
         LocksmithResult combined;
         combined.handles_query_ok = true;
@@ -549,7 +560,8 @@ int cli_main(const std::vector<std::wstring>& args)
             if (verbose)
             {
                 note(extra.empty() ? L"没有找到正在运行的程序: " + target + L"\n"
-                                   : L"程序 " + target + L": 找到 " + std::to_wstring(extra.size()) + L" 个进程（含子进程）\n");
+                                   : L"程序 " + target + L": 找到 " + std::to_wstring(extra.size()) +
+                                         L" 个进程（该程序的所有运行实例及子进程）\n");
             }
             merge_process_results(combined.processes, extra);
         }
