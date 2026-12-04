@@ -596,6 +596,9 @@ int cli_main(const std::vector<std::wstring>& args)
             warning += L"  ? " + path + L"\n";
         }
         note(warning);
+        // 有路径压根没被检查过，"查询成功"就是假结论：脚本按退出码判断会以为文件没被占用。
+        // `--wait` 分支对同一情形返回 1，这里保持一致（动作型命令仍只看动作结果）。
+        exit_code = 1;
     }
 
     if (!locks.handles_query_ok && !action_delete)

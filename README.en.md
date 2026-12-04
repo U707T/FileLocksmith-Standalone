@@ -30,7 +30,8 @@ see what's holding a file, kill the process, force-unlock it, or delete it. ~550
 > Passing a **directory** recurses into every file under it. `--unlock` / `--kill` on a directory
 > therefore acts on *all* files inside it, and requires an explicit `--yes`.
 >
-> Exit codes: `0` success; `1` failure or partial failure (query failure, refused/failed action).
+> Exit codes: `0` success; `1` failure or partial failure (query/enumeration failure, a path that was never checked,
+> refused/failed action).
 
 Everything else: `FileLocksmith.exe --help`.
 
