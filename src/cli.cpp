@@ -584,6 +584,8 @@ int cli_main(const std::vector<std::wstring>& args)
     stats.handles_query_ok = locks.handles_query_ok;
     stats.processes_query_ok = locks.processes_query_ok;
     int exit_code = 0;
+    // 动作之后的复核是否失败过：失败时"没有占用/没有进程要结束"都不能算结论。
+    bool query_lost = false;
     // --delete 是动作型命令：成败只看删除结果，查询阶段的告警不该把退出码带成失败。
     const bool action_delete = delete_files || delete_reboot;
 
@@ -683,21 +685,19 @@ int cli_main(const std::vector<std::wstring>& args)
             results.clear();
             stats.handles_query_ok = false;
             stats.processes_query_ok = false;
-            exit_code = 1;
+            query_lost = true;
         }
-
+        // 注意：这里只做中间播报，不结算退出码 —— `--unlock --kill` 组合里
+        // unlock 之后仍被占用是正常的（下一步的 kill 才负责结束它们），
+        // 立刻把 exit_code 置 1 会把最终成功报成失败。
+        // 退出码在 unlock/kill 两个阶段都跑完之后统一复核、统一结算（见下面）。
         if (!stats.handles_query_ok || !stats.processes_query_ok)
         {
-            note(L"警告: 解锁后重新查询失败，无法确认文件是否已解锁。\n");
+            query_lost = true;
         }
-        else if (results.empty())
+        else if (!results.empty() && kill)
         {
-            note(L"文件已经解锁。\n");
-        }
-        else
-        {
-            note(L"仍然被 " + std::to_wstring(results.size()) + L" 个进程占用（可用 --kill 结束它们，或用 --elevate 提权后重试）。\n");
-            exit_code = 1;
+            note(L"仍有 " + std::to_wstring(results.size()) + L" 个进程占用，继续按 --kill 结束…\n");
         }
     }
 
@@ -863,7 +863,20 @@ int cli_main(const std::vector<std::wstring>& args)
         else
         {
             const std::wstring reason = report.failures.empty() ? L"未知原因" : report.failures.front().message;
-            note(L"删除失败: " + reason + L"（可试试 --delete-reboot，或 --elevate 提权后重试）\n");
+            // 部分成功时必须报出已经删掉的数量：只报"删除失败"会让用户以为一个都没删，
+            // 从而重复排查/重跑（GUI 与 JSON 一直都有这个数字，文本模式缺了它）。
+            if (!report.done.empty() && !delete_reboot)
+            {
+                note(L"已删除 " + std::to_wstring(report.done.size()) + L"/" + std::to_wstring(targets.size()) +
+                     L" 个路径（进回收站；不支持回收站的卷或网络路径会永久删除）\n");
+            }
+            // 引导去 --delete-reboot 时必须说明它是永久删除（不进回收站、不可还原），
+            // 不能让用户在不知情的情况下把"可还原的删除"换成"不可还原的删除"。
+            note(std::wstring(delete_reboot ? L"安排重启后删除失败 " : L"删除失败 ") +
+                 std::to_wstring(report.failures.size()) + L" 个路径: " + reason +
+                 (delete_reboot ? L"（这项操作需要管理员权限，可试试 --elevate 提权后重试）\n"
+                                : L"（可试试 --delete-reboot（重启后永久删除，不进回收站、不可还原），"
+                                  L"或 --elevate 提权后重试）\n"));
         }
         if (!success)
         {
@@ -903,7 +916,11 @@ int cli_main(const std::vector<std::wstring>& args)
     {
         if (results.empty())
         {
-            note(L"没有找到需要结束的进程。\n");
+            // 上一次复核失败（query_lost）时不打印"没有找到"，那是查不到而不是没有。
+            if (!query_lost)
+            {
+                note(L"没有找到需要结束的进程。\n");
+            }
         }
         else
         {
@@ -946,7 +963,33 @@ int cli_main(const std::vector<std::wstring>& args)
             results.clear();
             stats.handles_query_ok = false;
             stats.processes_query_ok = false;
+            query_lost = true;
+        }
+        query_lost = query_lost || !stats.handles_query_ok || !stats.processes_query_ok;
+    }
+
+    // 动作后统一复核 + 退出码结算（unlock / kill 两个阶段都跑完之后）。
+    // 这样 `--unlock --kill` 不会在 unlock 阶段就把"仍被占用"写成失败：
+    // kill 之后文件可能已经解锁，"仍有占用"只按最后一次复核结算。
+    // 单条动作的硬失败（关句柄失败 / 结束进程失败）已在各自阶段计入 exit_code。
+    if ((unlock || kill) && !action_delete)
+    {
+        if (query_lost)
+        {
+            note(L"警告: 动作之后重新查询失败，无法确认文件是否已解锁（可试试 --elevate）。\n");
             exit_code = 1;
+        }
+        else if (!results.empty())
+        {
+            note(kill ? L"仍然被 " + std::to_wstring(results.size()) +
+                            L" 个进程占用（见上面的跳过/失败原因；可试试 --elevate 提权后重试）。\n"
+                      : L"仍然被 " + std::to_wstring(results.size()) +
+                            L" 个进程占用（可用 --kill 结束它们，或用 --elevate 提权后重试）。\n");
+            exit_code = 1;
+        }
+        else if (unlock)
+        {
+            note(L"文件已经解锁。\n");
         }
     }
 
