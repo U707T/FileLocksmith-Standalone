@@ -47,6 +47,41 @@ namespace gui::detail
             return count > 0 ? L"句柄 ×" + std::to_wstring(count) : L"模块映射";
         }
 
+        std::wstring process_list_text(const std::vector<ProcessResult>& targets, size_t max_shown)
+        {
+            std::wstring list;
+            for (size_t i = 0; i < targets.size() && i < max_shown; ++i)
+            {
+                list += L"  " + targets[i].name + L" (PID " + std::to_wstring(targets[i].pid) + L")\n";
+            }
+            if (targets.size() > max_shown)
+            {
+                list += L"  …还有 " + std::to_wstring(targets.size() - max_shown) + L" 个\n";
+            }
+            return list;
+        }
+
+        // reasons 是"原因文案 → 次数"。跳过有两种语义（进程已退出/PID 复用、
+        // 系统关键进程保护），GUI 必须保留原因，不能一律说成"已退出"：
+        // 那会把"拒绝执行"误导成"目标已经不在"。
+        std::wstring describe_reason_counts(const std::map<std::wstring, size_t>& reasons)
+        {
+            std::wstring text;
+            for (const auto& [reason, count] : reasons)
+            {
+                if (!text.empty())
+                {
+                    text += L"；";
+                }
+                text += reason;
+                if (count > 1)
+                {
+                    text += L" ×" + std::to_wstring(count);
+                }
+            }
+            return text;
+        }
+
         // 删除动作结束后刷新模型：把"已经删掉的"和"已经安排重启后删除的"从检查列表里移除，
         // 剩下的（失败还在的）继续保留并重扫。action_note 会由重扫完成消息合并进状态栏。
         void refresh_after_delete(const std::vector<std::wstring>& handled)
@@ -128,18 +163,8 @@ namespace gui::detail
             return;
         }
 
-        std::wstring list;
-        for (size_t i = 0; i < targets.size() && i < 8; ++i)
-        {
-            list += L"  " + targets[i].name + L" (PID " + std::to_wstring(targets[i].pid) + L")\n";
-        }
-        if (targets.size() > 8)
-        {
-            list += L"  …还有 " + std::to_wstring(targets.size() - 8) + L" 个\n";
-        }
-
-        const std::wstring question = L"确定要结束下面 " + std::to_wstring(targets.size()) + L" 个进程吗？\n\n" + list +
-                                      L"\n进程里的未保存数据会丢失。";
+        const std::wstring question = L"确定要结束下面 " + std::to_wstring(targets.size()) + L" 个进程吗？\n\n" +
+                                      process_list_text(targets, 8) + L"\n进程里的未保存数据会丢失。";
         const uint64_t generation = ui().input_generation;
         if (MessageBoxW(ui().window, question.c_str(), L"结束进程", MB_YESNO | MB_ICONWARNING) != IDYES)
         {
@@ -153,6 +178,7 @@ namespace gui::detail
         size_t killed = 0;
         size_t skipped = 0;
         size_t failed = 0;
+        std::map<std::wstring, size_t> skip_reasons;
         std::wstring reasons;
         for (const auto& process : targets)
         {
@@ -164,6 +190,7 @@ namespace gui::detail
                 break;
             case app::TerminateResult::skipped:
                 ++skipped;
+                ++skip_reasons[reason];
                 break;
             case app::TerminateResult::failed:
                 ++failed;
@@ -178,7 +205,7 @@ namespace gui::detail
         std::wstring note = L"已结束 " + std::to_wstring(killed) + L" 个进程";
         if (skipped > 0)
         {
-            note += L"，" + std::to_wstring(skipped) + L" 个已退出（跳过）";
+            note += L"，" + std::to_wstring(skipped) + L" 个已跳过：" + describe_reason_counts(skip_reasons);
         }
         if (failed > 0)
         {
@@ -202,8 +229,16 @@ namespace gui::detail
         }
 
         std::vector<ProcessResult> targets = ui().results;   // 快照
-        std::wstring question = L"确定要结束全部 " + std::to_wstring(targets.size()) + L" 个进程吗？\n\n"
-                                L"进程里的未保存数据会丢失。";
+        // 一次可能结束几十个进程（.lnk/.exe 展开会把该程序的运行实例与子进程一起并入），
+        // 只给数量的确认框不足以让用户判断 —— 和「结束进程」一样列出前几个名字/PID。
+        std::wstring question = L"确定要结束全部 " + std::to_wstring(targets.size()) + L" 个进程吗？\n\n" +
+                                process_list_text(targets, 8);
+        if (!ui().app_targets.empty())
+        {
+            question += L"\n其中 " + std::to_wstring(ui().app_targets.size()) +
+                        L" 个程序按 .lnk/.exe 展开成了「所有运行实例及子进程」（启动参数不参与匹配，同名 exe 的其它实例也在其中）。\n";
+        }
+        question += L"\n进程里的未保存数据会丢失。";
         const uint64_t generation = ui().input_generation;
         if (MessageBoxW(ui().window, question.c_str(), L"结束全部进程", MB_YESNO | MB_ICONWARNING) != IDYES)
         {
@@ -217,25 +252,27 @@ namespace gui::detail
         size_t killed = 0;
         size_t skipped = 0;
         size_t failed = 0;
+        std::map<std::wstring, size_t> skip_reasons;
+        std::map<std::wstring, size_t> fail_reasons;
         for (const auto& process : targets)
         {
             std::wstring reason;
             switch (app::terminate_process_checked(process.pid, process.image_path, process.create_time, reason))
             {
             case app::TerminateResult::ok: ++killed; break;
-            case app::TerminateResult::skipped: ++skipped; break;
-            case app::TerminateResult::failed: ++failed; break;
+            case app::TerminateResult::skipped: ++skipped; ++skip_reasons[reason]; break;
+            case app::TerminateResult::failed: ++failed; ++fail_reasons[reason]; break;
             }
         }
 
         std::wstring note = L"已结束 " + std::to_wstring(killed) + L" 个进程";
         if (skipped > 0)
         {
-            note += L"，" + std::to_wstring(skipped) + L" 个已退出（跳过）";
+            note += L"，" + std::to_wstring(skipped) + L" 个已跳过：" + describe_reason_counts(skip_reasons);
         }
         if (failed > 0)
         {
-            note += L"，" + std::to_wstring(failed) + L" 个无法结束（权限不足，可在「工具」菜单里以管理员身份重启）";
+            note += L"，无法结束 " + std::to_wstring(failed) + L" 个：" + describe_reason_counts(fail_reasons);
         }
         note += L"；";
         ui().action_note = note;
