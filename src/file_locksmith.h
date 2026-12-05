@@ -47,6 +47,14 @@ std::vector<ProcessResult> find_processes_recursive(const std::vector<std::wstri
 // "句柄已失效/已被复用，因此没有关闭"的条数 —— 这些不算失败。
 size_t release_handles(const std::vector<LockedHandle>& handles, std::vector<std::wstring>& failures, size_t* skipped = nullptr);
 
+// 只保留落在 targets 里的句柄：targets 是文件时按路径精确比较，是目录时按前缀比较
+// （目录下文件的句柄 path 是"目录\文件"）。
+//
+// 删除失败后的"强制关句柄"只能动失败路径的占用者：一次扫描收集到的句柄里还包括
+// 已删除成功路径、权限类失败路径的占用者，照全量集合关会超出用户在确认框里看到的
+// 范围（"拔 U 盘"副作用扩大到无关程序）。
+std::vector<LockedHandle> filter_handles_by_paths(const std::vector<LockedHandle>& handles, const std::vector<std::wstring>& targets);
+
 // 把一个 exe 路径展开成"这个程序的所有进程"：镜像路径匹配的进程，
 // include_children=true 时再加上它们的子进程、孙进程……
 std::vector<ProcessResult> find_application_processes(const std::wstring& executable, bool include_children);

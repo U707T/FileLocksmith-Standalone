@@ -361,66 +361,95 @@ namespace gui::detail
 
         if (!locked.empty() && !already_released_handles && !ui().handles.empty())
         {
-            // 第 2 道确认：强制关别人的句柄会影响别的程序，不能替用户点头
-            std::wstring holders;
-            size_t shown = 0;
-            for (const auto& process : ui().results)
+            // 只关"删除失败且仍然存在的路径"的占用者。整次扫描的 ui().handles 里还有
+            // 已删除成功路径、权限类失败路径的句柄：对它们动手既超出确认框承诺的范围，
+            // 又会让已删掉的路径在复核时被误报成"句柄已失效/被复用"。
+            const auto release_targets = filter_handles_by_paths(ui().handles, locked);
+            if (release_targets.empty())
             {
-                if (shown >= 8)
+                // 失败路径没有对应的可关闭句柄（占用可能来自模块映射，或枚举不完整）：
+                // 不要引导用户去关别的路径的句柄，走后面的"重启后删除"确认。
+                ui().action_note = L"删除失败：" +
+                                   (report.failures.empty() ? L"文件正被占用" : report.failures.front().message) + L"；";
+            }
+            else
+            {
+                // 第 2 道确认：强制关别人的句柄会影响别的程序，不能替用户点头
+                std::set<DWORD> holder_pids;
+                for (const auto& handle : release_targets)
                 {
-                    holders += L"  …还有其它进程\n";
-                    break;
+                    holder_pids.insert(handle.pid);
                 }
-                holders += L"  " + process.name + L" (PID " + std::to_wstring(process.pid) + L")\n";
-                ++shown;
-            }
-
-            const std::wstring reason = report.failures.empty() ? L"文件正被占用" : report.failures.front().message;
-            const std::wstring question =
-                L"删除失败：" + reason + L"\n\n"
-                L"要强制关闭占用者的文件句柄后再删一次吗？\n\n"
-                L"将关闭 " + std::to_wstring(ui().handles.size()) + L" 个句柄，涉及下面这些进程：\n" + holders +
-                L"\n⚠ 风险：这相当于不结束程序就直接拔 U 盘 —— 它们之后可能报错、崩溃，\n"
-                L"   或者丢掉未保存的数据。这一步不会结束任何进程。\n\n"
-                L"如果不想动它们，点「否」，改用「结束进程」或「全部结束」。";
-
-            if (MessageBoxW(ui().window, question.c_str(), L"删除文件 — 需要强制解除占用", MB_YESNO | MB_ICONEXCLAMATION) != IDYES)
-            {
-                // 第一轮可能已经删掉了别的路径：取消也要把那些从检查列表里移除。
-                ui().action_note = L"已取消删除（文件仍被占用）：" + reason + L"；";
-                refresh_after_delete(requested);
-                return;
-            }
-
-            std::vector<std::wstring> release_failures;
-            size_t skipped = 0;
-            const auto closed = release_handles(ui().handles, release_failures, &skipped);
-
-            // 关过的句柄值一律作废：重试失败、取消重启删除之后都不能再拿它们操作。
-            ui().handles.clear();
-            ui().handles_query_ok = false;
-            ui().result_valid = false;
-            update_button_states();
-            update_menu_state();
-
-            std::vector<std::wstring> retry;
-            for (const auto& path : locked)
-            {
-                if (is_path_present(path))
+                std::wstring holders;
+                size_t holder_count = 0;
+                for (const auto& process : ui().results)
                 {
-                    retry.push_back(path);
+                    if (holder_pids.count(process.pid) == 0)
+                    {
+                        continue;
+                    }
+                    ++holder_count;
+                    if (holder_count > 8)
+                    {
+                        continue;
+                    }
+                    holders += L"  " + process.name + L" (PID " + std::to_wstring(process.pid) + L")\n";
                 }
-            }
-            const DeleteReport retried = retry.empty() ? DeleteReport{} : delete_paths_report(retry);
-            report.done.insert(report.done.end(), retried.done.begin(), retried.done.end());
-            report.failures = retried.failures;
-            for (const auto& failure : other)
-            {
-                report.failures.push_back(failure);
-            }
+                if (holder_count > 8)
+                {
+                    holders += L"  …还有 " + std::to_wstring(holder_count - 8) + L" 个进程\n";
+                }
 
-            ui().action_note = L"已强制关闭 " + std::to_wstring(closed) + L" 个句柄" +
-                               (skipped > 0 ? L"（" + std::to_wstring(skipped) + L" 个已失效/已被复用，跳过）" : L"") + L"；";
+                const std::wstring reason = report.failures.empty() ? L"文件正被占用" : report.failures.front().message;
+                const std::wstring question =
+                    L"删除失败：" + reason + L"\n\n"
+                    L"要强制关闭占用者的文件句柄后再删一次吗？\n\n"
+                    L"将关闭 " + std::to_wstring(release_targets.size()) + L" 个句柄（只涉及让上面这些路径删不掉的进程）：\n" + holders +
+                    L"\n⚠ 风险：这相当于不结束程序就直接拔 U 盘 —— 它们之后可能报错、崩溃，\n"
+                    L"   或者丢掉未保存的数据。这一步不会结束任何进程。\n\n"
+                    L"如果不想动它们，点「否」，改用「结束进程」或「全部结束」。";
+
+                if (MessageBoxW(ui().window, question.c_str(), L"删除文件 — 需要强制解除占用", MB_YESNO | MB_ICONEXCLAMATION) != IDYES)
+                {
+                    // 第一轮可能已经删掉了别的路径：取消也要把那些从检查列表里移除，
+                    // 但删除失败、仍在磁盘上的路径必须留下（传 report.done，不是 requested）。
+                    ui().action_note = L"已取消删除（文件仍被占用）：" + reason + L"；";
+                    refresh_after_delete(report.done);
+                    return;
+                }
+
+                std::vector<std::wstring> release_failures;
+                size_t skipped = 0;
+                const auto closed = release_handles(release_targets, release_failures, &skipped);
+
+                // 关过的句柄值一律作废：重试失败、取消重启删除之后都不能再拿它们操作。
+                ui().handles.clear();
+                ui().handles_query_ok = false;
+                ui().result_valid = false;
+                update_button_states();
+                update_menu_state();
+
+                std::vector<std::wstring> retry;
+                for (const auto& path : locked)
+                {
+                    if (is_path_present(path))
+                    {
+                        retry.push_back(path);
+                    }
+                }
+                const DeleteReport retried = retry.empty() ? DeleteReport{} : delete_paths_report(retry);
+                report.done.insert(report.done.end(), retried.done.begin(), retried.done.end());
+                report.failures = retried.failures;
+                for (const auto& failure : other)
+                {
+                    report.failures.push_back(failure);
+                }
+
+                ui().action_note = L"已强制关闭 " + std::to_wstring(closed) + L"/" + std::to_wstring(release_targets.size()) +
+                                   L" 个句柄" +
+                                   (skipped > 0 ? L"（" + std::to_wstring(skipped) + L" 个已失效/已被复用，跳过）" : L"") +
+                                   L"（只关闭了删除失败路径的占用者）；";
+            }
         }
         else if (!other.empty() && locked.empty())
         {
@@ -428,7 +457,8 @@ namespace gui::detail
             ui().action_note = L"删除失败：" + other.front().message +
                                L"（这不是“被占用”能解决的问题：可能是权限 / 只读属性 / 文件被当成 DLL 映射；"
                                L"可试「以管理员身份重启」或检查文件属性）；";
-            refresh_after_delete(requested);
+            // 已删掉的成功路径要从检查列表移除，失败且仍在的路径必须留下。
+            refresh_after_delete(report.done);
             return;
         }
 
@@ -467,7 +497,9 @@ namespace gui::detail
         if (MessageBoxW(ui().window, question.c_str(), L"删除文件 — 重启后删除（不可还原）", MB_YESNO | MB_ICONWARNING) != IDYES)
         {
             ui().action_note = L"删除已取消：" + reason + L"（已删除的路径不受影响）；";
-            refresh_after_delete(requested);
+            // 只移除真正删掉的路径：取消重启后删除时失败路径还在磁盘上，
+            // 传 requested 会把它们也从检查列表清空，用户以为没在处理任何文件。
+            refresh_after_delete(report.done);
             return;
         }
 

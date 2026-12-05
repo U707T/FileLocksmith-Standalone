@@ -24,6 +24,55 @@ namespace
     {
         return !left.empty() && !right.empty() && _wcsicmp(left.c_str(), right.c_str()) == 0;
     }
+
+    bool path_equals_ci(const std::wstring& left, const std::wstring& right)
+    {
+        return _wcsicmp(left.c_str(), right.c_str()) == 0;
+    }
+
+    // candidate 是不是 directory 本身或它下面的东西。
+    bool path_is_under(const std::wstring& candidate, const std::wstring& directory)
+    {
+        std::wstring prefix = directory;
+        // 去掉结尾的分隔符；根目录 "C:\" 只有 3 个字符，必须保留，否则前缀为空。
+        while (prefix.size() > 3 && (prefix.back() == L'\\' || prefix.back() == L'/'))
+        {
+            prefix.pop_back();
+        }
+        if (prefix.empty() || candidate.size() < prefix.size() ||
+            _wcsnicmp(candidate.c_str(), prefix.c_str(), prefix.size()) != 0)
+        {
+            return false;
+        }
+        if (prefix.back() == L'\\' || prefix.back() == L'/')
+        {
+            return true;   // 前缀本身以分隔符结尾（例如 "C:\"）：已经是边界
+        }
+        if (candidate.size() == prefix.size())
+        {
+            return true;   // 就是目录本身
+        }
+        const wchar_t next = candidate[prefix.size()];
+        return next == L'\\' || next == L'/';
+    }
+
+    bool path_matches_any_target(const std::wstring& path, const std::vector<std::wstring>& targets)
+    {
+        for (const auto& target : targets)
+        {
+            if (path_equals_ci(path, target))
+            {
+                return true;
+            }
+            // 目录传进来时，句柄的 path 是"目录\文件"：按前缀匹配。
+            // 目标早已被删掉时按文件处理（只接受精确匹配）。
+            if (is_directory(target) && path_is_under(path, target))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
 }
 
 LocksmithResult find_locks(const std::vector<std::wstring>& paths, bool include_modules)
@@ -264,6 +313,20 @@ size_t release_handles(const std::vector<LockedHandle>& handles, std::vector<std
         *skipped = forgotten;
     }
     return closed;
+}
+
+std::vector<LockedHandle> filter_handles_by_paths(const std::vector<LockedHandle>& handles, const std::vector<std::wstring>& targets)
+{
+    std::vector<LockedHandle> filtered;
+    filtered.reserve(handles.size());
+    for (const auto& handle : handles)
+    {
+        if (path_matches_any_target(handle.path, targets))
+        {
+            filtered.push_back(handle);
+        }
+    }
+    return filtered;
 }
 
 std::vector<ProcessResult> find_application_processes(const std::wstring& executable, bool include_children)

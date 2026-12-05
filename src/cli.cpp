@@ -768,43 +768,65 @@ int cli_main(const std::vector<std::wstring>& args)
             }
             else if (!retryable.empty() && !locks.handles.empty())
             {
-                // 强制关别人的句柄是有影响的：先把占用者列出来，别让它悄悄发生
-                std::wstring holders;
-                for (const auto& process : results)
+                // 只关"删除失败且仍然存在的路径"的占用者：整次扫描的 locks.handles 里
+                // 还有已删除成功路径、权限类失败路径的句柄，一起关会超出用户需要，
+                // 也会让已删掉的路径在复核时被误报成"句柄已失效/被复用"。
+                const auto release_targets = filter_handles_by_paths(locks.handles, retryable);
+                if (release_targets.empty())
                 {
-                    holders += L"  " + process.name + L" (PID " + std::to_wstring(process.pid) + L")\n";
+                    note(L"没有找到这些删除失败路径对应的可关闭文件句柄（可能占用来自模块映射），"
+                         L"可改用 --kill 结束进程，或 --delete-reboot。\n");
                 }
-                note(L"占用者：\n" + holders);
-
-                std::vector<std::wstring> release_failures;
-                size_t skipped = 0;
-                const auto closed = release_handles(locks.handles, release_failures, &skipped);
-                note(L"已强制关闭 " + std::to_wstring(closed) + L" 个句柄" +
-                     (skipped > 0 ? L"（" + std::to_wstring(skipped) + L" 个已失效/已被复用，跳过）" : L"") +
-                     L"，重试删除…\n");
-                for (const auto& failure : release_failures)
+                else
                 {
-                    note(L"  ! " + failure + L"\n");
-                }
-                stats.closed_handles = closed;
-                stats.failed_handles = release_failures.size();
-
-                std::vector<std::wstring> retry;
-                for (const auto& path : retryable)
-                {
-                    if (is_path_present(path))
+                    // 强制关别人的句柄是有影响的：先把占用者列出来，别让它悄悄发生。
+                    // 只列真正持有这些失败路径句柄的进程（不是整次扫描的所有占用者）。
+                    std::set<DWORD> holder_pids;
+                    for (const auto& handle : release_targets)
                     {
-                        retry.push_back(path);
+                        holder_pids.insert(handle.pid);
                     }
-                }
-                const DeleteReport retried = delete_paths_report(retry);
-                report.done.insert(report.done.end(), retried.done.begin(), retried.done.end());
-                // 重试只覆盖"被占用"的那几条；其余失败（权限等）必须保留，否则会把
-                // "部分成功"误判成全部成功。
-                report.failures = retried.failures;
-                for (const auto& failure : others)
-                {
-                    report.failures.push_back(failure);
+                    std::wstring holders;
+                    for (const auto& process : results)
+                    {
+                        if (holder_pids.count(process.pid) != 0)
+                        {
+                            holders += L"  " + process.name + L" (PID " + std::to_wstring(process.pid) + L")\n";
+                        }
+                    }
+                    note(L"占用者（只含让上面这些路径删不掉的进程）：\n" + holders);
+
+                    std::vector<std::wstring> release_failures;
+                    size_t skipped = 0;
+                    const auto closed = release_handles(release_targets, release_failures, &skipped);
+                    note(L"已强制关闭 " + std::to_wstring(closed) + L"/" + std::to_wstring(release_targets.size()) +
+                         L" 个句柄" +
+                         (skipped > 0 ? L"（" + std::to_wstring(skipped) + L" 个已失效/已被复用，跳过）" : L"") +
+                         L"（只处理删除失败路径的占用者），重试删除…\n");
+                    for (const auto& failure : release_failures)
+                    {
+                        note(L"  ! " + failure + L"\n");
+                    }
+                    stats.closed_handles = closed;
+                    stats.failed_handles = release_failures.size();
+
+                    std::vector<std::wstring> retry;
+                    for (const auto& path : retryable)
+                    {
+                        if (is_path_present(path))
+                        {
+                            retry.push_back(path);
+                        }
+                    }
+                    const DeleteReport retried = delete_paths_report(retry);
+                    report.done.insert(report.done.end(), retried.done.begin(), retried.done.end());
+                    // 重试只覆盖"被占用"的那几条；其余失败（权限等）必须保留，否则会把
+                    // "部分成功"误判成全部成功。
+                    report.failures = retried.failures;
+                    for (const auto& failure : others)
+                    {
+                        report.failures.push_back(failure);
+                    }
                 }
             }
             else if (!retryable.empty())
