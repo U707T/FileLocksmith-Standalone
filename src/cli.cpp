@@ -946,8 +946,9 @@ int cli_main(const std::vector<std::wstring>& args)
     {
         if (results.empty())
         {
-            // 上一次复核失败（query_lost）时不打印"没有找到"，那是查不到而不是没有。
-            if (!query_lost)
+            // 上一次复核失败（query_lost）或枚举本身不可信时，不打印"没有找到" ——
+            // 那是查不到而不是没有。
+            if (!query_lost && stats.handles_query_ok && stats.processes_query_ok)
             {
                 note(L"没有找到需要结束的进程。\n");
             }
