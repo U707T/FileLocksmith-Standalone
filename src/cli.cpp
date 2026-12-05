@@ -420,57 +420,79 @@ int cli_main(const std::vector<std::wstring>& args)
         bool warned_enum = false;
         for (;;)
         {
-            LocksmithResult locks;
-            try
+            // 每 200ms 做一次全量枚举（遍历系统句柄表 + 逐句柄 DuplicateHandle/NtQueryObject
+            // + 每个进程取镜像路径与用户名）太贵：--wait --timeout 60000 会这样持续一分钟。
+            // 先做廉价探测：以 DELETE 权限试打开一次，只要还有路径被占用（共享冲突），
+            // 就说明"尚未解锁"，直接跳过这一轮全量枚举；探测显示都不挡住了，才跑完整枚举
+            // 确认（有的进程以 FILE_SHARE_DELETE 打开文件，探测能通过但仍持有句柄）。
+            // 首轮必须完整枚举：要发现"压根打不开的路径"，不能拿探测结果当结论。
+            bool still_blocked = false;
+            if (!first_pass)
             {
-                // 轮询时跳过模块扫描（那是最慢的一步），判定解锁前再完整查一次
-                locks = find_locks(paths, /* include_modules */ false);
-            }
-            catch (const std::exception& ex)
-            {
-                app::err(L"枚举失败: " + app::to_wstring(ex.what()) + L"\n");
-                return 1;
-            }
-
-            // 打不开的路径永远等不到解锁，直接报错（否则会立刻打印"文件已解锁"）
-            if (first_pass && !locks.unresolved_paths.empty())
-            {
-                for (const auto& path : locks.unresolved_paths)
+                for (const auto& path : paths)
                 {
-                    app::err(L"错误: 打不开 " + path + L"（不存在 / 没权限）\n");
-                }
-                return 1;
-            }
-            // 枚举失败时不能把"查不到"当成"已经解锁" —— 宁可报错退出。
-            if (!locks.handles_query_ok || !locks.processes_query_ok)
-            {
-                if (!warned_enum)
-                {
-                    warned_enum = true;
-                    app::err(L"警告: 枚举失败（可能权限不足），无法判断文件是否仍被占用；可试试 --elevate。\n");
+                    if (probe_delete_blocked_by_holder(path))
+                    {
+                        still_blocked = true;
+                        break;
+                    }
                 }
             }
-            first_pass = false;
 
-            if (locks.processes.empty() && locks.handles_query_ok && locks.processes_query_ok)
+            if (!still_blocked)
             {
-                bool still_locked = false;
-                bool full_ok = true;
+                LocksmithResult locks;
                 try
                 {
-                    const auto full = find_locks(paths, /* include_modules */ true);
-                    full_ok = full.handles_query_ok && full.processes_query_ok;
-                    still_locked = !full.processes.empty();
+                    // 轮询时跳过模块扫描（那是最慢的一步），判定解锁前再完整查一次
+                    locks = find_locks(paths, /* include_modules */ false);
                 }
-                catch (const std::exception&)
+                catch (const std::exception& ex)
                 {
-                    full_ok = false;
+                    app::err(L"枚举失败: " + app::to_wstring(ex.what()) + L"\n");
+                    return 1;
                 }
 
-                if (full_ok && !still_locked)
+                // 打不开的路径永远等不到解锁，直接报错（否则会立刻打印"文件已解锁"）
+                if (first_pass && !locks.unresolved_paths.empty())
                 {
-                    app::out(L"文件已解锁。\n");
-                    return 0;
+                    for (const auto& path : locks.unresolved_paths)
+                    {
+                        app::err(L"错误: 打不开 " + path + L"（不存在 / 没权限）\n");
+                    }
+                    return 1;
+                }
+                // 枚举失败时不能把"查不到"当成"已经解锁" —— 宁可报错退出。
+                if (!locks.handles_query_ok || !locks.processes_query_ok)
+                {
+                    if (!warned_enum)
+                    {
+                        warned_enum = true;
+                        app::err(L"警告: 枚举失败（可能权限不足），无法判断文件是否仍被占用；可试试 --elevate。\n");
+                    }
+                }
+                first_pass = false;
+
+                if (locks.processes.empty() && locks.handles_query_ok && locks.processes_query_ok)
+                {
+                    bool still_locked = false;
+                    bool full_ok = true;
+                    try
+                    {
+                        const auto full = find_locks(paths, /* include_modules */ true);
+                        full_ok = full.handles_query_ok && full.processes_query_ok;
+                        still_locked = !full.processes.empty();
+                    }
+                    catch (const std::exception&)
+                    {
+                        full_ok = false;
+                    }
+
+                    if (full_ok && !still_locked)
+                    {
+                        app::out(L"文件已解锁。\n");
+                        return 0;
+                    }
                 }
             }
 
