@@ -70,7 +70,12 @@ namespace gui::detail
     };
     constexpr int BUTTON_COUNT = static_cast<int>(sizeof(kButtonSpec) / sizeof(kButtonSpec[0]));
     constexpr UINT WM_FL_SEARCH_DONE = WM_APP + 1;
-    constexpr ULONG FL_COPYDATA_MAGIC = 0x464C534D; // 'FLSM'
+    constexpr ULONG FL_COPYDATA_MAGIC = 0x464C534D;        // 'FLSM'：替换当前检查（旧语义）
+    constexpr ULONG FL_COPYDATA_MAGIC_APPEND = 0x464C5341; // 'FLSA'：追加到当前检查
+    // 资源管理器多选时 verb 是 MultiSelectModel=Player：每个选中文件启动一个进程。
+    // 第二个及之后的实例把路径"转发"给已开窗口时必须**追加**而不是替换，
+    // 否则窗口最终只剩下最后到达的那个路径（其余 N-1 个从未被检查）。
+    // 拖放的 replace 语义不变（WM_DROPFILES 直接 add_paths(..., true)）。
     constexpr int COL_PROCESS = 0;
     constexpr int COL_PID = 1;
     constexpr int COL_USER = 2;
@@ -204,7 +209,9 @@ namespace gui::detail
     const ProcessResult* result_at(int row);
     void run_delete(const std::vector<std::wstring>& requested, bool already_released_handles);
     std::vector<int> selected_rows();
-    bool send_paths_to_instance(HWND target, const std::vector<std::wstring>& paths);
+    // 把路径转发给已经开着的窗口。append=true 用于资源管理器多选：每转发一次追加，
+    // 不替换已有检查（见 FL_COPYDATA_MAGIC_APPEND 的说明）。
+    bool send_paths_to_instance(HWND target, const std::vector<std::wstring>& paths, bool append);
     void set_busy(bool busy);
     void set_status(const std::wstring& text);
     void show_about();

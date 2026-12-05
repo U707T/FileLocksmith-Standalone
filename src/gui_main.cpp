@@ -34,11 +34,11 @@ namespace gui::detail
         return context.found;
     }
 
-    bool send_paths_to_instance(HWND target, const std::vector<std::wstring>& paths)
+    bool send_paths_to_instance(HWND target, const std::vector<std::wstring>& paths, bool append)
     {
         auto payload = join(paths, L"\n");
         COPYDATASTRUCT data{};
-        data.dwData = FL_COPYDATA_MAGIC;
+        data.dwData = append ? FL_COPYDATA_MAGIC_APPEND : FL_COPYDATA_MAGIC;
         data.cbData = static_cast<DWORD>((payload.size() + 1) * sizeof(wchar_t));
         data.lpData = const_cast<wchar_t*>(payload.c_str());
         return SendMessageW(target, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data)) != 0;
@@ -376,7 +376,8 @@ namespace gui::detail
         case WM_COPYDATA:
         {
             auto data = reinterpret_cast<const COPYDATASTRUCT*>(l_param);
-            if (data == nullptr || data->dwData != FL_COPYDATA_MAGIC || data->lpData == nullptr)
+            if (data == nullptr || (data->dwData != FL_COPYDATA_MAGIC && data->dwData != FL_COPYDATA_MAGIC_APPEND) ||
+                data->lpData == nullptr)
             {
                 return FALSE;
             }
@@ -405,7 +406,9 @@ namespace gui::detail
             }
 
             SetForegroundWindow(ui().window);
-            add_paths(incoming, /* replace */ true);
+            // 资源管理器多选转发：追加（每个文件一个进程，逐条到达）。
+            // 旧 magic 保持"替换"语义，兼容旧实例转发过来的路径。
+            add_paths(incoming, /* replace */ data->dwData != FL_COPYDATA_MAGIC_APPEND);
             return TRUE;
         }
 
@@ -590,16 +593,17 @@ namespace gui
         ui().action_note.clear();
         initialize_paths(paths);
 
-        // Multi-select from the shell starts one process per file: hand the paths
-        // over to the instance that is already running instead of opening a pile
-        // of windows.
+        // Multi-select from the shell starts one process per file (MultiSelectModel=Player):
+        // hand the paths over to the instance that is already running instead of opening a
+        // pile of windows. 转发必须用"追加"语义：否则窗口只保留最后到达的 1 个路径，
+        // 其余选中文件从未被检查（而且没有任何提示）。
         // （提权窗口现在也放行了 WM_COPYDATA，所以"拖到 exe 图标"在管理员模式下同样能转发成功；
         //   只有送不进去时才退化成自己开一个窗口——绝不允许静默退出。）
         if (!paths.empty())
         {
             if (HWND other = detail::find_other_instance())
             {
-                if (detail::send_paths_to_instance(other, paths))
+                if (detail::send_paths_to_instance(other, paths, /* append */ true))
                 {
                     return 0;
                 }
