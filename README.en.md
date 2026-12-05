@@ -65,7 +65,7 @@ build-msvc.bat        :: Windows + VS 2022
 cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=toolchain-mingw.cmake -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ```
 
-## Local tests (the same 15 cases as CI)
+## Local tests (the same 19 cases as CI)
 
 ```powershell
 # run from the repo root; the built exe lives under build\Release\ or dist\ (no exe in the repo)

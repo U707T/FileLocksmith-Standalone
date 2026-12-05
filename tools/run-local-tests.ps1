@@ -46,6 +46,29 @@ function ConvertTo-LongPath([string]$path) {
     return $path
 }
 
+# GUI 用例用：按窗口类名找窗口、读标题。项目没有 GUI 自动化框架，这里只用最小 Win32 调用；
+# 没有交互式桌面的环境（例如某些 CI/服务会话）找不到窗口时用例会跳过。
+Add-Type -Namespace FLTest -Name Win -MemberDefinition @'
+[DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+public static extern System.IntPtr FindWindowW(string className, string windowName);
+[DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+public static extern int GetWindowTextW(System.IntPtr hWnd, System.Text.StringBuilder text, int maxCount);
+'@
+function Wait-FLWindow([int]$TimeoutSeconds = 20) {
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        $hwnd = [FLTest.Win]::FindWindowW('FileLocksmithStandaloneWindow', $null)
+        if ($hwnd -ne [System.IntPtr]::Zero) { return $hwnd }
+        Start-Sleep -Milliseconds 300
+    }
+    return $null
+}
+function Get-FLWindowTitle($Hwnd) {
+    $buffer = New-Object System.Text.StringBuilder 512
+    [void][FLTest.Win]::GetWindowTextW($Hwnd, $buffer, $buffer.Capacity)
+    return $buffer.ToString()
+}
+
 # ---------------------------------------------------------------- 路径与参数
 $script:ExePath = if ($Exe -ne '') {
     (Resolve-Path -LiteralPath $Exe -ErrorAction Stop).Path
@@ -516,6 +539,96 @@ try {
     elseif ($errText.Trim() -eq '') { Write-Bad 'stderr 被重定向后诊断信息全部丢失（WriteConsoleW 写文件句柄）' }
     elseif ($errText -notmatch '打不开') { Write-Bad "stderr 里没有预期中文诊断（实际 '$($errText.Trim())'）" }
     else { Write-Ok '只重定向 stderr 时中文诊断仍以 UTF-8 落盘' }
+
+    # --- 用例 17：资源管理器多选转发到已开窗口时，路径必须"追加"而不是"替换" ---
+    #
+    # 右键 verb 是 MultiSelectModel=Player：资源管理器对每个选中文件各启动一个进程。
+    # 第二个及之后的实例把路径通过 WM_COPYDATA 转发给已开窗口；旧实现按"替换"处理，
+    # 窗口最终只剩最后到达的 1 个路径，其余文件从未被检查也没有任何提示。
+    Write-Case '用例 17 / 单实例转发：多选路径要合并进同一个窗口'
+    $guiA = Join-Path $script:Work 'forward-a.txt'
+    $guiB = Join-Path $script:Work 'forward-b.txt'
+    Set-Content -LiteralPath $guiA -Value 'a' -Encoding ASCII
+    Set-Content -LiteralPath $guiB -Value 'b' -Encoding ASCII
+    $gui1 = $null
+    $gui2 = $null
+    try {
+        $gui1 = Start-Process -FilePath $script:ExePath -ArgumentList (Quote-Arg $guiA) -PassThru
+        $hwnd = Wait-FLWindow 20
+        if ($null -eq $hwnd) {
+            Write-Skip "当前环境没有可交互的 GUI 窗口（进程存在: $(-not $gui1.HasExited)），跳过转发用例"
+        } else {
+            $title1 = Get-FLWindowTitle $hwnd
+            Write-Host "  第一个窗口标题: $title1"
+            $gui2 = Start-Process -FilePath $script:ExePath -ArgumentList (Quote-Arg $guiB) -PassThru
+            $secondExited = Wait-Until { $gui2.HasExited } 20
+            $merged = Wait-Until { (Get-FLWindowTitle $hwnd) -match '2 个路径' } 20
+            $title2 = Get-FLWindowTitle $hwnd
+            Write-Host "  转发后标题: $title2"
+            if (-not $secondExited) { Write-Bad '第二个实例没有把路径转发出去（进程仍在运行，可能自己开了新窗口）' }
+            elseif ($gui2.ExitCode -ne 0) { Write-Bad "转发实例退出码 $($gui2.ExitCode)（应为 0）" }
+            elseif (-not $merged) { Write-Bad "已开窗口没有合并第二个路径（标题: $title2）" }
+            else { Write-Ok '第二个路径被追加进已开窗口（标题显示 2 个路径，转发实例退出码 0）' }
+        }
+    }
+    finally {
+        foreach ($proc in @($gui1, $gui2)) {
+            if ($null -ne $proc) {
+                try { if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } } catch { }
+            }
+        }
+        Remove-Item -LiteralPath $guiA, $guiB -Force -ErrorAction SilentlyContinue
+    }
+
+    # --- 用例 18：--delete 部分成功：要报出已删除数量，并警告重启后删除不可还原 ---
+    Write-Case '用例 18 / --delete 部分成功的结果文案'
+    $partialFree = Join-Path $script:Work 'partial-a.txt'
+    $partialLocked = Join-Path $script:Work 'partial-b.txt'
+    Set-Content -LiteralPath $partialFree -Value 'a' -Encoding ASCII
+    Set-Content -LiteralPath $partialLocked -Value 'b' -Encoding ASCII
+    $locker = Start-Locker $partialLocked
+    Start-Sleep -Seconds 3
+    $r1 = Invoke-FL @($partialFree, $partialLocked, '--delete', '--no-unlock', '--cli')
+    Stop-Locker $locker
+    $partialOut = $r1.StdOut + $r1.StdErr
+    Write-Host "  stdout: $($r1.StdOut.Trim())"
+    Write-Host "  stderr: $($r1.StdErr.Trim())"
+    if ($r1.ExitCode -eq 0 -and -not (Test-Path -LiteralPath $partialLocked)) {
+        Write-Skip '当前环境没有挡住对被占用文件的删除，无法验证部分成功文案'
+    }
+    elseif ($r1.ExitCode -eq 0) { Write-Bad '部分失败时退出码不应为 0' }
+    elseif (-not (Test-Path -LiteralPath $partialLocked)) { Write-Bad '--no-unlock 时被占用的文件不应该被删掉' }
+    elseif (-not (Test-Path -LiteralPath $partialFree)) { Write-Bad '未被占用的文件没被删掉' }
+    elseif ($partialOut -notmatch '已删除\s+1/2') { Write-Bad "没有报出已删除数量（stdout: '$($r1.StdOut.Trim())'）" }
+    elseif ($partialOut -notmatch '不可还原') { Write-Bad '引导 --delete-reboot 时没有提示不可还原' }
+    else { Write-Ok '部分成功时报出已删除 1/2，并提示重启后删除不可还原' }
+    Remove-Item -LiteralPath $partialFree, $partialLocked -Force -ErrorAction SilentlyContinue
+
+    # --- 用例 19：--wait 等待解锁（轮询先做廉价探测；解锁立即返回，被占用按 timeout 返回 1）---
+    Write-Case '用例 19 / --wait 等待解锁'
+    if ($SkipHandleTests) {
+        Write-Skip '当前环境跳过依赖句柄枚举的 --wait 用例'
+    } else {
+        $waitFree = Join-Path $script:Work 'wait-free.txt'
+        Set-Content -LiteralPath $waitFree -Value 'x' -Encoding ASCII
+        $r = Invoke-FL @($waitFree, '--wait', '--timeout', '5000', '--cli')
+        $unlockedOk = ($r.ExitCode -eq 0) -and ($r.StdOut -match '文件已解锁')
+        $locker = Start-Locker $waitFree
+        Start-Sleep -Seconds 2
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
+        $r2 = Invoke-FL @($waitFree, '--wait', '--timeout', '1200', '--cli')
+        $watch.Stop()
+        Stop-Locker $locker
+        Write-Host "  未占用: 退出码 $($r.ExitCode)  stdout: $($r.StdOut.Trim())"
+        Write-Host "  被占用: 退出码 $($r2.ExitCode)  耗时 $([int]$watch.Elapsed.TotalMilliseconds)ms  stderr: $($r2.StdErr.Trim())"
+        if (-not $unlockedOk) { Write-Bad "未被占用时应立即成功（退出码 $($r.ExitCode)）" }
+        elseif ($r2.ExitCode -ne 1) { Write-Bad "被占用 + --timeout 应返回 1（实际 $($r2.ExitCode)）" }
+        elseif ($r2.StdErr -notmatch '等待超时') { Write-Bad '超时时没有打印"等待超时"' }
+        elseif ($watch.Elapsed.TotalMilliseconds -lt 1000) { Write-Bad '超时判断明显提前（< 1s）' }
+        elseif ($watch.Elapsed.TotalMilliseconds -gt 30000) { Write-Bad '超时判断明显滞后（> 30s）' }
+        else { Write-Ok '未占用立即返回 0；被占用按 timeout 返回 1' }
+        Remove-Item -LiteralPath $waitFree -Force -ErrorAction SilentlyContinue
+    }
 }
 finally {
     Restore-Integration

@@ -62,7 +62,7 @@ build-msvc.bat        :: Windows + VS 2022
 cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=toolchain-mingw.cmake -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ```
 
-## 本地自测（与 CI 同一套 15 个用例）
+## 本地自测（与 CI 同一套 19 个用例）
 
 ```powershell
 # 从仓库根执行；产物在 build\Release\ 或 dist\（仓库里不放 exe）
