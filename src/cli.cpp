@@ -556,12 +556,20 @@ int cli_main(const std::vector<std::wstring>& args)
 
         for (const auto& target : app_targets)
         {
-            auto extra = find_application_processes(target, /* include_children */ true);
+            bool extra_ok = true;
+            auto extra = find_application_processes(target, /* include_children */ true, &extra_ok);
+            if (!extra_ok)
+            {
+                // .lnk/.exe 展开失败不能当成"程序没在运行"：把失败汇入查询状态，
+                // 退出码与 JSON processesQueryOk 都要反映出来。
+                combined.processes_query_ok = false;
+            }
             if (verbose)
             {
-                note(extra.empty() ? L"没有找到正在运行的程序: " + target + L"\n"
-                                   : L"程序 " + target + L": 找到 " + std::to_wstring(extra.size()) +
-                                         L" 个进程（该程序的所有运行实例及子进程）\n");
+                note(!extra_ok ? L"警告: 无法枚举进程列表，不能确认程序是否正在运行: " + target + L"\n"
+                     : extra.empty() ? L"没有找到正在运行的程序: " + target + L"\n"
+                                     : L"程序 " + target + L": 找到 " + std::to_wstring(extra.size()) +
+                                           L" 个进程（该程序的所有运行实例及子进程）\n");
             }
             merge_process_results(combined.processes, extra);
         }

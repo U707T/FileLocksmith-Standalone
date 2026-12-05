@@ -212,8 +212,16 @@ namespace gui::detail
                     // 快捷方式 / exe：展开成整棵进程树后并入结果
                     for (const auto& target : app_targets)
                     {
-                        auto extra = find_application_processes(target, /* include_children */ true);
-                        if (!extra.empty())
+                        bool extra_ok = true;
+                        auto extra = find_application_processes(target, /* include_children */ true, &extra_ok);
+                        if (!extra_ok)
+                        {
+                            // 枚举失败 ≠ 没在运行：让结果进入"查询失败"分支，
+                            // 不能显示成"没有占用"。
+                            payload->locks.processes_query_ok = false;
+                            payload->app_note += L"「" + target + L"」进程枚举失败；";
+                        }
+                        else if (!extra.empty())
                         {
                             payload->app_note += L"「" + target + L"」展开出 " + std::to_wstring(extra.size()) + L" 个进程；";
                         }

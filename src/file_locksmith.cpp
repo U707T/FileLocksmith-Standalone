@@ -329,15 +329,21 @@ std::vector<LockedHandle> filter_handles_by_paths(const std::vector<LockedHandle
     return filtered;
 }
 
-std::vector<ProcessResult> find_application_processes(const std::wstring& executable, bool include_children)
+std::vector<ProcessResult> find_application_processes(const std::wstring& executable, bool include_children, bool* ok)
 {
     std::vector<ProcessResult> result;
 
     NtdllExtensions nt_ext;
-    bool ok = false;
-    auto processes = nt_ext.processes_ex(&ok, /* include_modules */ false);
-    if (!ok)
+    bool query_ok = false;
+    auto processes = nt_ext.processes_ex(&query_ok, /* include_modules */ false);
+    if (ok != nullptr)
     {
+        *ok = query_ok;
+    }
+    if (!query_ok)
+    {
+        // 枚举失败 ≠ 这个程序没在运行：调用方必须把 ok=false 汇入查询状态，
+        // 否则受限环境里 `FileLocksmith.exe app.exe --kill` 会报"没有找到需要结束的进程"。
         return result;
     }
 

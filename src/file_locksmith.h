@@ -57,7 +57,10 @@ std::vector<LockedHandle> filter_handles_by_paths(const std::vector<LockedHandle
 
 // 把一个 exe 路径展开成"这个程序的所有进程"：镜像路径匹配的进程，
 // include_children=true 时再加上它们的子进程、孙进程……
-std::vector<ProcessResult> find_application_processes(const std::wstring& executable, bool include_children);
+// ok 非空时回写"进程枚举是否成功"：失败时返回空列表，但调用方不能把它当成
+// "这个程序没在运行"（受限环境里枚举可能被拒绝）。与 LocksmithResult 的
+// processes_query_ok 语义一致。
+std::vector<ProcessResult> find_application_processes(const std::wstring& executable, bool include_children, bool* ok = nullptr);
 
 // 把 extra 里的进程合并进 into（按 PID 去重，files 取并集）
 void merge_process_results(std::vector<ProcessResult>& into, const std::vector<ProcessResult>& extra);
