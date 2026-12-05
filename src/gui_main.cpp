@@ -651,15 +651,31 @@ namespace gui
         }
 
         // 再夹到当前工作区以内（换到更小的屏幕/更高 DPI 时窗口不要超出可用区域）。
-        POINT anchor{ window_x == CW_USEDEFAULT ? 0 : window_x, window_y == CW_USEDEFAULT ? 0 : window_y };
-        if (HMONITOR monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTOPRIMARY))
+        // 只夹尺寸还不够：保存的坐标可能只有极小部分在屏内（窗口本来就压到屏幕边缘，
+        // 或显示器布局变化后残留），启动后窗口几乎不可见。所以 x/y 也要夹进工作区，
+        // 保证标题栏在屏内可见（用户看得见、抓得住）。
+        // 选显示器用整个窗口矩形而不是左上角：左上角可能刚好在屏外（窗口压边时），
+        // 用矩形才能选中窗口实际所在的那块显示器。
+        RECT restored_rect{ window_x == CW_USEDEFAULT ? 0 : window_x,
+                            window_y == CW_USEDEFAULT ? 0 : window_y,
+                            (window_x == CW_USEDEFAULT ? 0 : window_x) + window_width,
+                            (window_y == CW_USEDEFAULT ? 0 : window_y) + window_height };
+        const bool saved_position = window_x != CW_USEDEFAULT && window_y != CW_USEDEFAULT;
+        HMONITOR monitor = saved_position ? MonitorFromRect(&restored_rect, MONITOR_DEFAULTTOPRIMARY) : nullptr;
+        if (monitor == nullptr)
+        {
+            POINT origin{};
+            monitor = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+        }
+        if (monitor != nullptr)
         {
             MONITORINFO monitor_info{};
             monitor_info.cbSize = sizeof(monitor_info);
             if (GetMonitorInfoW(monitor, &monitor_info))
             {
-                const int work_width = monitor_info.rcWork.right - monitor_info.rcWork.left;
-                const int work_height = monitor_info.rcWork.bottom - monitor_info.rcWork.top;
+                const RECT& work = monitor_info.rcWork;
+                const int work_width = work.right - work.left;
+                const int work_height = work.bottom - work.top;
                 if (window_width > work_width)
                 {
                     window_width = work_width;
@@ -667,6 +683,14 @@ namespace gui
                 if (window_height > work_height)
                 {
                     window_height = work_height;
+                }
+
+                if (saved_position)
+                {
+                    // 尺寸已经夹进工作区，这里把左上角也夹进去：完整可见（标题栏自然可见），
+                    // 不会出现"窗口在屏内只有一条 10px 的边"的情况。
+                    window_x = std::max(work.left, std::min(window_x, work.right - window_width));
+                    window_y = std::max(work.top, std::min(window_y, work.bottom - window_height));
                 }
             }
         }
