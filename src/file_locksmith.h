@@ -45,7 +45,34 @@ std::vector<ProcessResult> find_processes_recursive(const std::vector<std::wstri
 //
 // 返回成功关闭的句柄数；failures 里是每个失败的原因；skipped（可空）是
 // "句柄已失效/已被复用，因此没有关闭"的条数 —— 这些不算失败。
-size_t release_handles(const std::vector<LockedHandle>& handles, std::vector<std::wstring>& failures, size_t* skipped = nullptr);
+// summary（可空）按 PID 汇总关闭/跳过/失败情况，给 CLI 的 JSON 动作明细用；
+// GUI 不需要，传 nullptr 即可。
+struct HandleReleaseSummary
+{
+    DWORD pid = 0;
+    size_t closed = 0;
+    size_t stale = 0;      // 已失效/已被复用，没有关闭
+    bool failed = false;
+    std::wstring reason;   // 失败原因（同一个 PID 只记一次）
+};
+size_t release_handles(const std::vector<LockedHandle>& handles, std::vector<std::wstring>& failures, size_t* skipped = nullptr,
+                       std::vector<HandleReleaseSummary>* summary = nullptr);
+
+// 只读复核（零副作用）：逐条判断"如果现在强制解锁，这条句柄会被关闭 / 会被跳过 / 无法判断"。
+// 与 release_handles 共用同一套"复制独立引用 + NtQueryObject 对象名比对"逻辑，但不关闭任何
+// 源句柄，也不结束/影响任何进程 —— 只用于 --dry-run 预演。
+// failure 非空表示无法打开目标进程（同一个 PID 只在第一条句柄上报一次，与 release_handles 一致）。
+struct HandleProbe
+{
+    DWORD pid = 0;
+    bool would_close = false;
+    bool stale = false;
+    std::wstring failure;
+};
+std::vector<HandleProbe> probe_handles_for_release(const std::vector<LockedHandle>& handles, size_t* stale = nullptr);
+
+// 按 PID 统计句柄数（GUI 的"占用方式"列与 CLI JSON 的 "handles"/"kind" 字段共用同一算法）。
+std::map<DWORD, int> count_handles_by_pid(const std::vector<LockedHandle>& handles);
 
 // 只保留落在 targets 里的句柄：targets 是文件时按路径精确比较，是目录时按前缀比较
 // （目录下文件的句柄 path 是"目录\文件"）。

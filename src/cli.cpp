@@ -38,6 +38,8 @@ namespace
         text += L"  --no-unlock        配合 --delete：不要自动强制关闭占用者的句柄，失败就失败\n";
         text += L"  --delete-reboot    安排重启后删除（不进回收站，需要管理员）\n";
         text += L"  --yes              允许对目录执行 --unlock / --kill（会递归作用于目录下所有文件）\n";
+        text += L"  --dry-run          配合 --unlock / --kill / --delete 使用：只打印会做什么，不执行任何动作\n";
+        text += L"                     （预演零副作用：不关句柄、不结束进程、不删除文件）\n";
         text += L"  --version          显示版本\n";
         text += L"  -h, --help         显示本帮助\n\n";
         text += L"退出码: 0 = 成功；1 = 失败或部分失败（查询失败、动作被拒/失败都会返回 1）。\n";
@@ -81,6 +83,14 @@ namespace
     }
 
     // 会随动作变化的统计：脚本可以据此判断"真的关掉/结束了几个、失败几个"。
+    // 2.6.0 起动作明细（逐 PID 的 result/reason）也在这里收集，序列化进 JSON 的 "actions"。
+    struct ActionRecord
+    {
+        DWORD pid = 0;
+        std::wstring result;   // closed / killed / skipped / failed / unverifiable / closable / stale
+        std::wstring reason;
+    };
+
     struct ActionStats
     {
         bool handles_query_ok = true;
@@ -90,10 +100,17 @@ namespace
         size_t killed_processes = 0;
         size_t failed_processes = 0;
         size_t skipped_processes = 0;
+        bool dry_run = false;
+        std::vector<ActionRecord> actions;
     };
 
-    std::wstring to_json(const std::vector<ProcessResult>& results, const std::vector<std::wstring>& unresolved, const ActionStats& stats)
+    std::wstring to_json(const std::vector<ProcessResult>& results, const std::vector<std::wstring>& unresolved,
+                         const std::vector<LockedHandle>& handles, const ActionStats& stats)
     {
+        // 每个进程"怎么占用的"：句柄数 > 0 是句柄，0 说明只是模块映射（文件被当成 DLL/EXE 加载）。
+        // 与 GUI 的"占用方式"列共用同一个算法（count_handles_by_pid）。
+        const std::map<DWORD, int> handle_counts = count_handles_by_pid(handles);
+
         std::wstring out = L"{\"processes\":[";
         bool first_process = true;
         for (const auto& result : results)
@@ -104,9 +121,13 @@ namespace
             }
             first_process = false;
 
+            const int handle_count = handle_counts.count(result.pid) != 0 ? handle_counts.at(result.pid) : 0;
+
             out += L"{\"pid\":" + std::to_wstring(result.pid);
             out += L",\"name\":\"" + json_escape(result.name) + L"\"";
             out += L",\"user\":\"" + json_escape(result.user) + L"\"";
+            out += L",\"handles\":" + std::to_wstring(handle_count);
+            out += L",\"kind\":\"" + std::wstring(handle_count > 0 ? L"handle" : L"module") + L"\"";
             out += L",\"files\":[";
             bool first_file = true;
             for (const auto& file : result.files)
@@ -140,7 +161,22 @@ namespace
         out += L",\"killedProcesses\":" + std::to_wstring(stats.killed_processes);
         out += L",\"failedProcesses\":" + std::to_wstring(stats.failed_processes);
         out += L",\"skippedProcesses\":" + std::to_wstring(stats.skipped_processes);
-        out += L"}";
+        out += L",\"dryRun\":" + std::wstring(stats.dry_run ? L"true" : L"false");
+        // 动作明细：区分"被系统关键进程保护跳过"与"结束/关闭失败"（只增字段）。
+        out += L",\"actions\":[";
+        bool first_action = true;
+        for (const auto& action : stats.actions)
+        {
+            if (!first_action)
+            {
+                out += L',';
+            }
+            first_action = false;
+            out += L"{\"pid\":" + std::to_wstring(action.pid) +
+                   L",\"result\":\"" + json_escape(action.result) +
+                   L"\",\"reason\":\"" + json_escape(action.reason) + L"\"}";
+        }
+        out += L"]}";
         return out;
     }
 
@@ -214,7 +250,7 @@ namespace
     constexpr const wchar_t* kKnownFlags[] = {
         L"--json", L"--kill", L"--unlock", L"--wait", L"--timeout",
         L"--sendto", L"--delete", L"--delete-reboot", L"--no-unlock", L"--yes",
-        L"--help", L"-h", L"--version", L"--cli", L"--gui",
+        L"--dry-run", L"--help", L"-h", L"--version", L"--cli", L"--gui",
         L"--register", L"--unregister", L"--elevate",
     };
 
@@ -263,6 +299,7 @@ int cli_main(const std::vector<std::wstring>& args)
     bool delete_reboot = false;
     bool no_unlock = false;
     bool assume_yes = false;
+    bool dry_run = false;
     int timeout_ms = -1;
     std::vector<std::wstring> paths;
 
@@ -304,6 +341,10 @@ int cli_main(const std::vector<std::wstring>& args)
         else if (arg == L"--yes")
         {
             assume_yes = true;
+        }
+        else if (arg == L"--dry-run")
+        {
+            dry_run = true;
         }
         else if (arg == L"--timeout")
         {
@@ -400,6 +441,19 @@ int cli_main(const std::vector<std::wstring>& args)
     if (paths.empty())
     {
         app::err(L"错误: 没有指定任何路径。\n\n" + usage());
+        return 1;
+    }
+
+    // --dry-run 是"预演"：必须配合一个动作才有意义（否则和普通查询没有区别，用户容易
+    // 误以为动作已经执行过）。
+    if (dry_run && !unlock && !kill && !delete_files && !delete_reboot)
+    {
+        app::err(L"错误: --dry-run 需要配合 --unlock / --kill / --delete / --delete-reboot 使用。\n\n" + usage());
+        return 1;
+    }
+    if (dry_run && wait)
+    {
+        app::err(L"错误: --dry-run 不能与 --wait 一起使用（--wait 会在解锁前一直轮询）。\n");
         return 1;
     }
 
@@ -645,7 +699,8 @@ int cli_main(const std::vector<std::wstring>& args)
     }
 
     // 目录 + 破坏性动作：作用范围会递归到目录下所有文件，必须先让用户知道。
-    if ((unlock || kill) && !assume_yes)
+    // 预演（--dry-run）本身零副作用，不需要 --yes 门禁：它正好用来先看范围。
+    if ((unlock || kill) && !assume_yes && !dry_run)
     {
         std::vector<std::wstring> dirs;
         for (const auto& path : paths)
@@ -671,6 +726,299 @@ int cli_main(const std::vector<std::wstring>& args)
         }
     }
 
+    // ------------------------------------------------------------------
+    //  --dry-run：预演。只做只读检查 + 打印计划，**不执行任何动作**。
+    //  与真动作共用同一套复核逻辑（probe_handles_for_release / probe_terminate_process /
+    //  probe_delete_blocked_by_holder），所以结论和真执行一致；这里绝不调用
+    //  DuplicateHandle(DUPLICATE_CLOSE_SOURCE) / TerminateProcess / SHFileOperation /
+    //  MoveFileEx(...DELAY_UNTIL_REBOOT)。
+    // ------------------------------------------------------------------
+    if (dry_run)
+    {
+        auto display_name = [&](DWORD pid) -> std::wstring {
+            for (const auto& process : results)
+            {
+                if (process.pid == pid)
+                {
+                    return process.name;
+                }
+            }
+            return {};
+        };
+
+        // 每个 PID 的预演结果：句柄按"可关闭 / 已失效 / 无法判断"分类
+        struct UnlockPlan
+        {
+            size_t handles = 0;
+            size_t closable = 0;
+            size_t stale = 0;
+            size_t unverifiable = 0;
+            std::wstring reason;
+        };
+        struct KillPlan
+        {
+            DWORD pid = 0;
+            std::wstring name;
+            std::wstring result;   // ok / skipped / failed
+            std::wstring reason;
+        };
+        struct DeletePlan
+        {
+            std::wstring path;
+            std::wstring verdict;   // deletable / blocked / failed / missing
+            std::wstring message;
+        };
+
+        std::map<DWORD, UnlockPlan> unlock_plan;
+        std::vector<KillPlan> kill_plan;
+        std::vector<DeletePlan> delete_plan;
+        size_t closable_total = 0;
+        size_t stale_total = 0;
+        size_t unverifiable_total = 0;
+        size_t skipped_missing = 0;
+
+        std::wstring text = L"[预演] 只报告计划，不执行任何动作。\n";
+
+        if ((unlock || kill) && !assume_yes)
+        {
+            std::vector<std::wstring> dirs;
+            for (const auto& path : paths)
+            {
+                if (is_directory_path(path))
+                {
+                    dirs.push_back(path);
+                }
+            }
+            if (!dirs.empty())
+            {
+                text += L"\n注意: 参数里有 " + std::to_wstring(dirs.size()) +
+                        L" 个目录；真动作会递归作用于目录下的所有文件（预演不需要 --yes）。\n";
+            }
+        }
+
+        if (unlock)
+        {
+            if (locks.handles.empty())
+            {
+                text += L"\n--unlock：没有找到可强制关闭的文件句柄。\n";
+            }
+            else
+            {
+                size_t stale_handles = 0;
+                const auto probes = probe_handles_for_release(locks.handles, &stale_handles);
+                for (const auto& probe : probes)
+                {
+                    auto& plan = unlock_plan[probe.pid];
+                    ++plan.handles;
+                    if (probe.would_close)
+                    {
+                        ++plan.closable;
+                        ++closable_total;
+                    }
+                    else if (probe.stale)
+                    {
+                        ++plan.stale;
+                    }
+                    else
+                    {
+                        ++plan.unverifiable;
+                        ++unverifiable_total;
+                        if (plan.reason.empty() && !probe.failure.empty())
+                        {
+                            plan.reason = probe.failure;
+                        }
+                    }
+                }
+                stale_total = stale_handles;
+
+                text += L"\n--unlock：将关闭 " + std::to_wstring(locks.handles.size()) + L" 个文件句柄（按 PID）：\n";
+                for (const auto& entry : unlock_plan)
+                {
+                    text += L"  PID " + std::to_wstring(entry.first);
+                    const std::wstring name = display_name(entry.first);
+                    if (!name.empty())
+                    {
+                        text += L" (" + name + L")";
+                    }
+                    text += L"：" + std::to_wstring(entry.second.handles) + L" 个 — ";
+                    if (entry.second.unverifiable > 0)
+                    {
+                        text += L"无法判断（" +
+                                (entry.second.reason.empty() ? std::wstring(L"无法打开进程，需要管理员权限？")
+                                                             : entry.second.reason) +
+                                L"）";
+                    }
+                    else if (entry.second.closable > 0)
+                    {
+                        text += L"复核通过，会关闭";
+                    }
+                    else
+                    {
+                        text += L"已失效/已被复用，会跳过";
+                    }
+                    text += L"\n";
+                }
+                text += L"  小计：可关闭 " + std::to_wstring(closable_total) +
+                        L"、已失效/已被复用 " + std::to_wstring(stale_total) +
+                        L"、无法判断 " + std::to_wstring(unverifiable_total) + L"。\n";
+            }
+        }
+
+        if (kill)
+        {
+            if (results.empty())
+            {
+                text += L"\n--kill：没有需要结束的进程。\n";
+            }
+            else
+            {
+                text += L"\n--kill：将结束 " + std::to_wstring(results.size()) + L" 个进程：\n";
+                for (const auto& process : results)
+                {
+                    KillPlan row;
+                    row.pid = process.pid;
+                    row.name = process.name;
+                    std::wstring reason;
+                    // 只读预演：与 terminate_process_checked 共用保护与身份校验，不结束进程。
+                    switch (app::probe_terminate_process(process.pid, process.image_path, process.create_time, reason))
+                    {
+                    case app::TerminateResult::ok:
+                        row.result = L"ok";
+                        row.reason = L"可以结束";
+                        break;
+                    case app::TerminateResult::skipped:
+                        row.result = L"skipped";
+                        row.reason = L"会跳过：" + reason;
+                        break;
+                    case app::TerminateResult::failed:
+                        row.result = L"failed";
+                        row.reason = L"会失败：" + reason;
+                        break;
+                    }
+                    text += L"  PID " + std::to_wstring(row.pid) + L" (" + row.name + L")：" + row.reason + L"\n";
+                    kill_plan.push_back(std::move(row));
+                }
+            }
+        }
+
+        if (delete_files || delete_reboot)
+        {
+            const wchar_t* action = delete_reboot ? L"--delete-reboot" : L"--delete";
+            text += std::wstring(L"\n") + action + L"：将处理 " + std::to_wstring(paths.size()) +
+                    L" 个路径（不执行任何删除）：\n";
+            for (const auto& path : paths)
+            {
+                DeletePlan row;
+                row.path = path;
+                if (!is_path_present(path))
+                {
+                    row.verdict = L"missing";
+                    row.message = L"本来就不存在，会跳过";
+                    ++skipped_missing;
+                }
+                else
+                {
+                    // probe_delete_blocked_by_holder 只读：以 DELETE 权限试打开一次，随即关闭。
+                    int code = 0;
+                    if (probe_delete_blocked_by_holder(path, &code))
+                    {
+                        row.verdict = L"blocked";
+                        row.message = L"被占用：真动作会先询问并强制关闭占用者的句柄";
+                    }
+                    else if (code != 0)
+                    {
+                        row.verdict = L"failed";
+                        row.message = delete_reboot
+                                          ? L"可能失败：错误码 " + std::to_wstring(code) + L"（重启后删除需要管理员权限）"
+                                          : L"可能失败：错误码 " + std::to_wstring(code) + L"（权限 / 只读属性 / 被当成 DLL 映射）";
+                    }
+                    else
+                    {
+                        row.verdict = L"deletable";
+                        row.message = delete_reboot ? L"可以安排重启后删除（不进回收站、不可还原）"
+                                                    : L"可以删除（进回收站）";
+                    }
+                }
+                text += L"  " + row.path + L" — " + row.message + L"\n";
+                delete_plan.push_back(std::move(row));
+            }
+        }
+
+        text += L"\n未执行任何动作（--dry-run）。\n";
+        note(text);
+
+        if (json_output)
+        {
+            // 预演有独立的 JSON 结构（新开关，没有旧脚本兼容问题）：只描述计划，
+            // 不写 success/deleted 这类"已经发生"的字段，避免脚本误判。
+            std::wstring out = L"{\"dryRun\":true,\"actions\":[";
+            bool first = true;
+            for (const auto& entry : unlock_plan)
+            {
+                if (!first)
+                {
+                    out += L',';
+                }
+                first = false;
+                const std::wstring name = display_name(entry.first);
+                std::wstring result;
+                std::wstring reason;
+                if (entry.second.unverifiable > 0)
+                {
+                    result = L"unverifiable";
+                    reason = entry.second.reason.empty() ? L"无法打开进程，需要管理员权限？" : entry.second.reason;
+                }
+                else if (entry.second.closable > 0)
+                {
+                    result = L"closable";
+                    reason = L"复核通过，会关掉这些句柄";
+                }
+                else
+                {
+                    result = L"stale";
+                    reason = L"已失效/已被复用，会跳过";
+                }
+                out += L"{\"action\":\"unlock\",\"pid\":" + std::to_wstring(entry.first) +
+                       L",\"name\":\"" + json_escape(name) + L"\"";
+                out += L",\"handles\":" + std::to_wstring(entry.second.handles);
+                out += L",\"closable\":" + std::to_wstring(entry.second.closable);
+                out += L",\"stale\":" + std::to_wstring(entry.second.stale);
+                out += L",\"unverifiable\":" + std::to_wstring(entry.second.unverifiable);
+                out += L",\"result\":\"" + json_escape(result) + L"\"";
+                out += L",\"reason\":\"" + json_escape(reason) + L"\"}";
+            }
+            for (const auto& row : kill_plan)
+            {
+                if (!first)
+                {
+                    out += L',';
+                }
+                first = false;
+                out += L"{\"action\":\"kill\",\"pid\":" + std::to_wstring(row.pid) +
+                       L",\"name\":\"" + json_escape(row.name) + L"\"";
+                out += L",\"result\":\"" + json_escape(row.result) + L"\"";
+                out += L",\"reason\":\"" + json_escape(row.reason) + L"\"}";
+            }
+            out += L"],\"delete\":[";
+            first = true;
+            for (const auto& row : delete_plan)
+            {
+                if (!first)
+                {
+                    out += L',';
+                }
+                first = false;
+                out += L"{\"path\":\"" + json_escape(row.path) +
+                       L"\",\"verdict\":\"" + json_escape(row.verdict) +
+                       L"\",\"message\":\"" + json_escape(row.message) + L"\"}";
+            }
+            out += L"],\"skippedMissing\":" + std::to_wstring(skipped_missing) + L"}";
+            app::out(out + L"\n");
+        }
+
+        return exit_code;
+    }
+
     // 1) 先尝试强制解除占用（关句柄，不结束进程）
     if (unlock)
     {
@@ -682,18 +1030,41 @@ int cli_main(const std::vector<std::wstring>& args)
         {
             std::vector<std::wstring> failures;
             size_t skipped = 0;
-            const auto closed = release_handles(locks.handles, failures, &skipped);
-            std::wstring summary = L"已强制关闭 " + std::to_wstring(closed) + L"/" + std::to_wstring(locks.handles.size()) +
+            std::vector<HandleReleaseSummary> summary;
+            const auto closed = release_handles(locks.handles, failures, &skipped, &summary);
+            std::wstring summary_text = L"已强制关闭 " + std::to_wstring(closed) + L"/" + std::to_wstring(locks.handles.size()) +
                                    L" 个文件句柄";
             if (skipped > 0)
             {
-                summary += L"（" + std::to_wstring(skipped) + L" 个已失效/已被复用，跳过）";
+                summary_text += L"（" + std::to_wstring(skipped) + L" 个已失效/已被复用，跳过）";
             }
-            summary += L"（进程没有被结束，但持有它的程序可能出现异常，请自行确认）。\n";
-            note(summary);
+            summary_text += L"（进程没有被结束，但持有它的程序可能出现异常，请自行确认）。\n";
+            note(summary_text);
             for (const auto& failure : failures)
             {
                 note(L"  ! " + failure + L"\n");
+            }
+            // 动作明细（JSON 的 "actions"）：逐 PID 区分"关闭成功 / 跳过 / 失败"，
+            // 脚本不用再解析中文失败文案。
+            for (const auto& entry : summary)
+            {
+                std::wstring reason_text = L"关闭 " + std::to_wstring(entry.closed) + L" 个句柄";
+                if (entry.stale > 0)
+                {
+                    reason_text += L"，跳过 " + std::to_wstring(entry.stale) + L" 个已失效/已被复用";
+                }
+                if (entry.failed)
+                {
+                    stats.actions.push_back(ActionRecord{ entry.pid, L"failed", entry.reason });
+                }
+                else if (entry.closed > 0)
+                {
+                    stats.actions.push_back(ActionRecord{ entry.pid, L"closed", reason_text });
+                }
+                else
+                {
+                    stats.actions.push_back(ActionRecord{ entry.pid, L"skipped", reason_text });
+                }
             }
             stats.closed_handles = closed;
             stats.failed_handles = failures.size();
@@ -748,9 +1119,11 @@ int cli_main(const std::vector<std::wstring>& args)
                 pending.push_back(target);
             }
         }
-        if (pending.size() != targets.size())
+        // 原本就存在、但删除前已经不在的路径数：JSON 的 "skippedMissing"（只增字段）。
+        const size_t skipped_missing = targets.size() - pending.size();
+        if (skipped_missing > 0)
         {
-            note(L"提示: " + std::to_wstring(targets.size() - pending.size()) + L" 个路径已经不存在，跳过。\n");
+            note(L"提示: " + std::to_wstring(skipped_missing) + L" 个路径已经不存在，跳过。\n");
         }
 
         DeleteReport report;
@@ -917,7 +1290,9 @@ int cli_main(const std::vector<std::wstring>& args)
         {
             std::wstring out = L"{\"action\":\"" + std::wstring(delete_reboot ? L"deleteReboot" : L"delete") +
                                L"\",\"paths\":" + std::to_wstring(targets.size()) +
+                               L",\"skippedMissing\":" + std::to_wstring(skipped_missing) +
                                L",\"scheduledReboot\":" + (reboot_scheduled ? L"true" : L"false") +
+                               L",\"dryRun\":false" +
                                L",\"success\":" + (success ? L"true" : L"false") +
                                L",\"deleted\":" + std::to_wstring(report.done.size()) +
                                L",\"failed\":" + std::to_wstring(report.failures.size()) +
@@ -964,14 +1339,17 @@ int cli_main(const std::vector<std::wstring>& args)
                 case app::TerminateResult::ok:
                     ++stats.killed_processes;
                     text += L"已结束进程 " + std::to_wstring(result.pid) + L" (" + result.name + L")\n";
+                    stats.actions.push_back(ActionRecord{ result.pid, L"killed", std::wstring() });
                     break;
                 case app::TerminateResult::skipped:
                     ++stats.skipped_processes;
                     text += L"已跳过进程 " + std::to_wstring(result.pid) + L" (" + result.name + L")：" + reason + L"\n";
+                    stats.actions.push_back(ActionRecord{ result.pid, L"skipped", reason });
                     break;
                 case app::TerminateResult::failed:
                     ++stats.failed_processes;
                     text += L"无法结束进程 " + std::to_wstring(result.pid) + L" (" + result.name + L")：" + reason + L"\n";
+                    stats.actions.push_back(ActionRecord{ result.pid, L"failed", reason });
                     break;
                 }
             }
@@ -1026,7 +1404,7 @@ int cli_main(const std::vector<std::wstring>& args)
 
     if (json_output)
     {
-        app::out(to_json(results, locks.unresolved_paths, stats) + L"\n");
+        app::out(to_json(results, locks.unresolved_paths, locks.handles, stats) + L"\n");
     }
     else
     {

@@ -35,6 +35,11 @@ namespace app
     };
     TerminateResult terminate_process_checked(DWORD pid, const std::wstring& image_path, long long create_time, std::wstring& reason);
 
+    // 只读预演：判断"如果现在结束这个进程，会成功 / 被跳过 / 失败"以及原因，**不结束任何进程**。
+    // 与 terminate_process_checked 共用同一套系统关键进程保护与身份校验（镜像路径 + 创建时间），
+    // 保证 --dry-run 的结论与真动作一致。返回 ok 仅表示"真动作预计能结束它"。
+    TerminateResult probe_terminate_process(DWORD pid, const std::wstring& image_path, long long create_time, std::wstring& reason);
+
     // 系统关键进程保护：结束这些进程会让系统蓝屏 / 强制注销 / 丢失未保存工作。
     // 管理员模式下本工具能 TerminateProcess 它们，所以必须在动作前拦住。
     bool is_protected_process(DWORD pid, const std::wstring& image_path);

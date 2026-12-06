@@ -207,49 +207,18 @@ namespace
     }
 }
 
-size_t release_handles(const std::vector<LockedHandle>& handles, std::vector<std::wstring>& failures, size_t* skipped)
+namespace
 {
-    size_t closed = 0;
-    size_t forgotten = 0;
-
-    // 复核句柄指向用它（只有 file_handle_to_kernel_name 一个用途）
-    NtdllExtensions nt_ext;
-
-    // 同一个进程只 OpenProcess 一次
-    std::map<DWORD, HANDLE> process_cache;
-    // 打开失败的进程只报一次错（同一个 PID 的多个句柄不必刷屏）
-    std::map<DWORD, DWORD> open_errors;
-
-    for (const auto& item : handles)
+    enum class HandleProbeState
     {
-        HANDLE process = nullptr;
-        if (auto it = process_cache.find(item.pid); it != process_cache.end())
-        {
-            process = it->second;
-        }
-        else
-        {
-            process = OpenProcess(PROCESS_DUP_HANDLE, FALSE, item.pid);
-            process_cache[item.pid] = process;
-            if (process == nullptr)
-            {
-                open_errors[item.pid] = GetLastError();
-            }
-        }
+        ready,   // 复核通过：现在还指向扫描时的那个对象
+        stale,   // 已失效 / 已被复用：真动作会跳过
+    };
 
-        if (process == nullptr)
-        {
-            if (auto it = open_errors.find(item.pid); it != open_errors.end() && it->second != 0)
-            {
-                failures.push_back(L"PID " + std::to_wstring(item.pid) + L": 无法打开进程 (错误码 " +
-                                   std::to_wstring(it->second) + L")，需要管理员权限？");
-                it->second = 0;
-            }
-            continue;
-        }
-
-        // 第一步：复制一份**独立引用**用于复核。复制失败说明那个句柄已经不存在
-        // （目标进程自己关掉了它）—— 锁其实已经释放，记入 skipped，不关任何东西。
+    // 复核单条句柄是否仍指向扫描时的对象。只读：复制一份独立引用取名字，**不关闭源句柄**。
+    // release_handles 与 probe_handles_for_release 共用，保证"预演"和"真动作"的判断一致。
+    HandleProbeState probe_locked_handle(NtdllExtensions& nt_ext, HANDLE process, const LockedHandle& item)
+    {
         HANDLE probe = nullptr;
         if (!DuplicateHandle(process,
                              reinterpret_cast<HANDLE>(item.handle),
@@ -259,19 +228,98 @@ size_t release_handles(const std::vector<LockedHandle>& handles, std::vector<std
                              FALSE,
                              DUPLICATE_SAME_ACCESS))
         {
-            ++forgotten;
+            // 复制失败说明那个句柄已经不存在（目标进程自己关掉了它）—— 锁其实已经释放
+            return HandleProbeState::stale;
+        }
+
+        const std::wstring current_name = nt_ext.file_handle_to_kernel_name(probe);
+        CloseHandle(probe);
+        return same_kernel_name(current_name, item.kernel_name) ? HandleProbeState::ready : HandleProbeState::stale;
+    }
+
+    // 同一个 PID 的多个句柄只需要打开一次进程；打开失败也只报一次原因。
+    struct ProcessHandleCache
+    {
+        NtdllExtensions nt_ext;
+        std::map<DWORD, HANDLE> processes;
+        std::map<DWORD, DWORD> open_errors;
+
+        HANDLE open(DWORD pid, std::wstring& failure)
+        {
+            HANDLE process = nullptr;
+            if (auto it = processes.find(pid); it != processes.end())
+            {
+                process = it->second;
+            }
+            else
+            {
+                process = OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid);
+                processes[pid] = process;
+                if (process == nullptr)
+                {
+                    open_errors[pid] = GetLastError();
+                }
+            }
+
+            if (process == nullptr)
+            {
+                if (auto it = open_errors.find(pid); it != open_errors.end() && it->second != 0)
+                {
+                    failure = L"PID " + std::to_wstring(pid) + L": 无法打开进程 (错误码 " +
+                              std::to_wstring(it->second) + L")，需要管理员权限？";
+                    it->second = 0;   // 同一个 PID 只报一次，避免刷屏
+                }
+            }
+            return process;
+        }
+
+        ~ProcessHandleCache()
+        {
+            for (auto& entry : processes)
+            {
+                if (entry.second != nullptr)
+                {
+                    CloseHandle(entry.second);
+                }
+            }
+        }
+    };
+}
+
+size_t release_handles(const std::vector<LockedHandle>& handles, std::vector<std::wstring>& failures, size_t* skipped,
+                       std::vector<HandleReleaseSummary>* summary)
+{
+    size_t closed = 0;
+    size_t forgotten = 0;
+
+    ProcessHandleCache cache;
+    std::map<DWORD, HandleReleaseSummary> by_pid;
+
+    for (const auto& item : handles)
+    {
+        std::wstring failure;
+        HANDLE process = cache.open(item.pid, failure);
+        if (!failure.empty())
+        {
+            failures.push_back(failure);
+            auto& entry = by_pid[item.pid];
+            entry.pid = item.pid;
+            entry.failed = true;
+            entry.reason = failure;
+        }
+        if (process == nullptr)
+        {
             continue;
         }
 
-        // 复核这个句柄现在还指不指向扫描时的那个对象。句柄数值会被系统复用，
-        // 隔了一段时间再按数值关，可能关掉目标进程里另一个不相干的句柄。
-        // 只查"本来就要关的这几条"，而且这些句柄在扫描时刚成功取过名字，
-        // 挂死风险远低于遍历全系统句柄。
-        const std::wstring current_name = nt_ext.file_handle_to_kernel_name(probe);
-        CloseHandle(probe);
-        if (!same_kernel_name(current_name, item.kernel_name))
+        // 第一步：复核句柄是否仍指向扫描时的那个对象（只读，不关任何东西）。
+        // 句柄数值会被系统复用，隔了一段时间再按数值关，可能关掉目标进程里另一个不相干的句柄。
+        if (probe_locked_handle(cache.nt_ext, process, item) == HandleProbeState::stale)
         {
             ++forgotten;
+            auto& entry = by_pid[item.pid];
+            entry.pid = item.pid;
+            ++entry.stale;
             continue;
         }
 
@@ -292,19 +340,22 @@ size_t release_handles(const std::vector<LockedHandle>& handles, std::vector<std
                 CloseHandle(duplicate);
             }
             ++closed;
+            auto& entry = by_pid[item.pid];
+            entry.pid = item.pid;
+            ++entry.closed;
         }
         else
         {
-            failures.push_back(L"PID " + std::to_wstring(item.pid) + L" 句柄 " + to_hex(item.handle) +
-                               L": 关闭失败 (错误码 " + std::to_wstring(GetLastError()) + L")");
-        }
-    }
-
-    for (auto& [pid, process] : process_cache)
-    {
-        if (process != nullptr)
-        {
-            CloseHandle(process);
+            const std::wstring text = L"PID " + std::to_wstring(item.pid) + L" 句柄 " + to_hex(item.handle) +
+                                      L": 关闭失败 (错误码 " + std::to_wstring(GetLastError()) + L")";
+            failures.push_back(text);
+            auto& entry = by_pid[item.pid];
+            entry.pid = item.pid;
+            entry.failed = true;
+            if (entry.reason.empty())
+            {
+                entry.reason = text;
+            }
         }
     }
 
@@ -312,7 +363,63 @@ size_t release_handles(const std::vector<LockedHandle>& handles, std::vector<std
     {
         *skipped = forgotten;
     }
+    if (summary != nullptr)
+    {
+        summary->clear();
+        summary->reserve(by_pid.size());
+        for (auto& entry : by_pid)
+        {
+            summary->push_back(entry.second);
+        }
+    }
     return closed;
+}
+
+std::vector<HandleProbe> probe_handles_for_release(const std::vector<LockedHandle>& handles, size_t* stale)
+{
+    std::vector<HandleProbe> probes;
+    probes.reserve(handles.size());
+    size_t forgotten = 0;
+
+    ProcessHandleCache cache;
+    for (const auto& item : handles)
+    {
+        HandleProbe probe;
+        probe.pid = item.pid;
+        std::wstring failure;
+        HANDLE process = cache.open(item.pid, failure);
+        probe.failure = failure;
+        if (process != nullptr)
+        {
+            // 只读复核：绝不 DuplicateHandle(DUPLICATE_CLOSE_SOURCE)。
+            if (probe_locked_handle(cache.nt_ext, process, item) == HandleProbeState::ready)
+            {
+                probe.would_close = true;
+            }
+            else
+            {
+                probe.stale = true;
+                ++forgotten;
+            }
+        }
+        probes.push_back(std::move(probe));
+    }
+
+    if (stale != nullptr)
+    {
+        *stale = forgotten;
+    }
+    return probes;
+}
+
+std::map<DWORD, int> count_handles_by_pid(const std::vector<LockedHandle>& handles)
+{
+    std::map<DWORD, int> counts;
+    for (const auto& handle : handles)
+    {
+        ++counts[handle.pid];
+    }
+    return counts;
 }
 
 std::vector<LockedHandle> filter_handles_by_paths(const std::vector<LockedHandle>& handles, const std::vector<std::wstring>& targets)

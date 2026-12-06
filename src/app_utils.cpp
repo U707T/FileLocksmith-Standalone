@@ -327,66 +327,86 @@ namespace app
         return result;
     }
 
-    TerminateResult terminate_process_checked(DWORD pid, const std::wstring& image_path, long long create_time, std::wstring& reason)
+    namespace
     {
-        reason.clear();
-        // 关键进程保护必须在 OpenProcess 之前：管理员模式下这些进程是打得开的，
-        // 一旦 TerminateProcess 成功就是蓝屏 / 立即注销 / 桌面会话崩溃。
-        if (is_protected_process(pid, image_path))
+        // 打开目标进程并复核身份（系统关键进程保护 + PID 复用校验）。
+        // 成功时 process 返回有效句柄（调用方负责 CloseHandle）；失败时 reason 说明原因。
+        // terminate_process_checked 与 probe_terminate_process 共用，保证预演与真动作结论一致。
+        TerminateResult open_verified_process(DWORD pid, const std::wstring& image_path, long long create_time,
+                                             std::wstring& reason, HANDLE& process)
         {
-            reason = L"系统关键进程，已跳过（结束它会导致蓝屏或强制注销）";
-            return TerminateResult::skipped;
-        }
-        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pid);
-        if (process == nullptr)
-        {
-            const DWORD code = GetLastError();
-            if (code == ERROR_INVALID_PARAMETER)
+            process = nullptr;
+            // 关键进程保护必须在 OpenProcess 之前：管理员模式下这些进程是打得开的，
+            // 一旦 TerminateProcess 成功就是蓝屏 / 立即注销 / 桌面会话崩溃。
+            if (is_protected_process(pid, image_path))
             {
-                reason = L"进程已退出或 PID 已被复用";
+                reason = L"系统关键进程，已跳过（结束它会导致蓝屏或强制注销）";
                 return TerminateResult::skipped;
             }
-            reason = L"无法打开进程 (错误码 " + std::to_wstring(code) + L")，可能需要管理员权限";
-            return TerminateResult::failed;
-        }
+            process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pid);
+            if (process == nullptr)
+            {
+                const DWORD code = GetLastError();
+                if (code == ERROR_INVALID_PARAMETER)
+                {
+                    reason = L"进程已退出或 PID 已被复用";
+                    return TerminateResult::skipped;
+                }
+                reason = L"无法打开进程 (错误码 " + std::to_wstring(code) + L")，可能需要管理员权限";
+                return TerminateResult::failed;
+            }
 
-        // 身份校验：镜像路径 + 创建时间。宁可少杀一个，也不要杀错一个。
-        bool same_process = true;
-        if (!image_path.empty())
-        {
-            std::vector<wchar_t> buffer(MAX_PATH * 2, L'\0');
-            DWORD length = static_cast<DWORD>(buffer.size());
-            if (QueryFullProcessImageNameW(process, 0, buffer.data(), &length) == 0)
+            // 身份校验：镜像路径 + 创建时间。宁可少杀一个，也不要杀错一个。
+            bool same_process = true;
+            if (!image_path.empty())
             {
-                same_process = false;
-            }
-            else if (_wcsicmp(buffer.data(), image_path.c_str()) != 0)
-            {
-                same_process = false;
-            }
-        }
-        if (same_process && create_time != 0)
-        {
-            FILETIME creation{}, exit_time{}, kernel_time{}, user_time{};
-            if (GetProcessTimes(process, &creation, &exit_time, &kernel_time, &user_time))
-            {
-                const long long actual = (static_cast<long long>(creation.dwHighDateTime) << 32) | creation.dwLowDateTime;
-                if (actual != create_time)
+                std::vector<wchar_t> buffer(MAX_PATH * 2, L'\0');
+                DWORD length = static_cast<DWORD>(buffer.size());
+                if (QueryFullProcessImageNameW(process, 0, buffer.data(), &length) == 0)
+                {
+                    same_process = false;
+                }
+                else if (_wcsicmp(buffer.data(), image_path.c_str()) != 0)
                 {
                     same_process = false;
                 }
             }
-            else
+            if (same_process && create_time != 0)
             {
-                same_process = false;
+                FILETIME creation{}, exit_time{}, kernel_time{}, user_time{};
+                if (GetProcessTimes(process, &creation, &exit_time, &kernel_time, &user_time))
+                {
+                    const long long actual = (static_cast<long long>(creation.dwHighDateTime) << 32) | creation.dwLowDateTime;
+                    if (actual != create_time)
+                    {
+                        same_process = false;
+                    }
+                }
+                else
+                {
+                    same_process = false;
+                }
             }
-        }
 
-        if (!same_process)
+            if (!same_process)
+            {
+                CloseHandle(process);
+                process = nullptr;
+                reason = L"进程已退出或 PID 已被复用（镜像/创建时间不一致，已跳过）";
+                return TerminateResult::skipped;
+            }
+            return TerminateResult::ok;
+        }
+    }
+
+    TerminateResult terminate_process_checked(DWORD pid, const std::wstring& image_path, long long create_time, std::wstring& reason)
+    {
+        reason.clear();
+        HANDLE process = nullptr;
+        const TerminateResult state = open_verified_process(pid, image_path, create_time, reason, process);
+        if (state != TerminateResult::ok)
         {
-            CloseHandle(process);
-            reason = L"进程已退出或 PID 已被复用（镜像/创建时间不一致，已跳过）";
-            return TerminateResult::skipped;
+            return state;
         }
 
         const bool terminated = TerminateProcess(process, 0) != 0;
@@ -405,6 +425,18 @@ namespace app
             return TerminateResult::failed;
         }
         return TerminateResult::ok;
+    }
+
+    TerminateResult probe_terminate_process(DWORD pid, const std::wstring& image_path, long long create_time, std::wstring& reason)
+    {
+        reason.clear();
+        HANDLE process = nullptr;
+        const TerminateResult state = open_verified_process(pid, image_path, create_time, reason, process);
+        if (process != nullptr)
+        {
+            CloseHandle(process);   // 只读预演：拿到与真动作相同的权限结论后立刻释放
+        }
+        return state;
     }
 
     bool is_protected_process(DWORD pid, const std::wstring& image_path)
