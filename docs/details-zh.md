@@ -113,16 +113,26 @@ FileLocksmith-Standalone/
 
 - **「工具」菜单里一键开关资源管理器右键菜单**（勾选项的状态就是当前状态），
   还能添加「发送到」入口、打开「发送到」文件夹；要查的路径用「文件」菜单里的
-  **检查文件…（Ctrl+O）/ 检查文件夹…** 加进来；
+  **检查文件…（Ctrl+O）/ 检查文件夹…** 加进来，或者用 **从剪贴板粘贴路径（Ctrl+V）**：
+  构建日志、资源管理器「复制为路径」、聊天文本里的路径可以一次贴进来（按行拆分、兼容外层引号，
+  也支持分号分隔；粘贴是**追加**到当前检查，不是替换）；
 - **结果列表**：**进程 / PID / 用户 / 占用方式 / 文件**（进程带图标；「占用方式」区分`句柄 ×N`与`模块映射`）；
-  **多选**（Ctrl / Shift）后可批量结束、批量定位；**右键菜单**可结束 / 定位 / 复制进程路径 / 复制 PID / 复制整行 / 全选；
+  **点击列头可排序**（同一列再点切换升/降序，表头显示箭头；重扫后保持排序，选中项按 PID 保持）；
+  **多选**（Ctrl / Shift）后可批量结束、批量定位；**右键菜单**可结束 / 打开检查的文件位置 /
+  **打开进程所在位置**（定位占用进程自己的 exe，与"被检查文件"区分）/ 复制进程路径 / 复制 PID / 复制整行 / 全选；
+- **检查内容与未检查路径可见**：多路径时副标题只显示「首个路径（等 N 个路径）」，鼠标悬停看完整列表，
+  「文件 → 查看检查内容…」列出全部；打不开、实际没被检查的路径，状态栏会给出 1–2 个示例，
+  「文件 → 查看未检查的路径…」列出完整清单；
 - **按钮分两组**：左边是"对结果的动作"（结束进程 / 全部结束 / 强制解锁 / 删除检查的文件…，都有确认框），
   右边是查看类（重新检查 / 打开所在位置）；**悬停任意按钮会显示它到底做什么**（三个危险动作的区别写在那里）；
-- 快捷键：`F5` 重新检查、`Delete` 结束选中的进程、`Ctrl+C` 复制整行、`Ctrl+A` 全选、`Ctrl+O` 检查文件；
+- 快捷键：`F5` 重新检查、`Delete` 结束选中的进程、`Ctrl+C` 复制整行、`Ctrl+A` 全选、`Ctrl+O` 检查文件、
+  `Ctrl+V` 粘贴路径、`Ctrl+Shift+O` 追加文件；
 - 列表里选中进程 → `结束进程`；`全部结束` 一键清理；`强制解锁` → 关句柄不杀进程（见第 5 节）；
   双击某行 → 在资源管理器中定位该文件；没选中时相关按钮是灰的；
-- 扫描时会显示已用秒数；窗口位置/大小（含最大化）与列宽会记住；
+- 扫描时会显示已用秒数；**扫描中关窗会先确认一次**（说明"要等这一轮扫描结束才退出"），
+  窗口位置/大小（含最大化）与列宽会记住；
  - 「帮助 → 关于」里能看到系统版本、是否管理员、右键菜单与「发送到」的当前状态；
+ - 「帮助 → 复制诊断信息」把这些环境信息 + 当前检查的路径/结果计数一次性写进剪贴板（反馈问题时直接粘，B5）；
 - 权限不够（系统进程看不到/杀不掉）时点 `以管理员身份重启`。
 
 ### 命令行
@@ -136,6 +146,8 @@ FileLocksmith.exe report.docx --delete --no-unlock  # 同上，但绝不自动�
 FileLocksmith.exe locked.sys --delete-reboot # 安排重启后删除（需要管理员）
 FileLocksmith.exe C:\build --kill --yes     # 结束所有占用该目录的进程（目录必须显式 --yes）
 FileLocksmith.exe setup.exe --wait --timeout 60000   # 等文件解锁，最多 60 秒
+FileLocksmith.exe report.docx --kill --dry-run       # 预演：只打印会结束谁，不执行（零副作用）
+FileLocksmith.exe report.docx --delete --dry-run --json   # 预演删除计划（JSON 带 "dryRun":true）
 FileLocksmith.exe --elevate report.docx     # 提权后重开
 FileLocksmith.exe --register                # 添加右键菜单项（仅当前用户 HKCU）
 FileLocksmith.exe --unregister              # 移除右键菜单项
@@ -147,10 +159,16 @@ FileLocksmith.exe --sendto                  # 加到「发送到」菜单（Win1
 
 **退出码**：`0` 成功；`1` 失败或部分失败（查询/枚举失败、有路径压根没被检查、动作被拒/失败都会返回 1），方便脚本判断。
 
+**`--dry-run` 预演**：配合 `--unlock` / `--kill` / `--delete` / `--delete-reboot` 使用，只打印"会关哪些 PID 的句柄 /
+会结束哪些进程 / 哪些路径能删、哪些删不掉及原因"，**不做任何动作**（不关句柄、不结束进程、不删除文件）。
+与真动作共用同一套复核/身份校验，因此结论一致。预演本身成功返回 0；查询阶段的警告（例如路径打不开）仍按 1。
+预演对目录**不需要 `--yes`**（零副作用，正好用来先看范围）。
+
 ### 拖入的语义
 
 **拖放 / 打开方式 / 命令行传参 = 新的一次检查**：会清空上一次的路径与结果再扫描（只想看新的那个文件时最顺手）。
-想同时查多个路径时，用「文件 → **追加文件到当前检查…（Ctrl+Shift+O）**」，或者一次多选后一起拖进来。
+想同时查多个路径时，用「文件 → **追加文件到当前检查…（Ctrl+Shift+O）**」或 **Ctrl+V 粘贴路径**
+（两者都是追加），也可以一次多选后一起拖进来。
 
 ### 拖不进去？看这里
 
@@ -174,19 +192,38 @@ FileLocksmith.exe --sendto                  # 加到「发送到」菜单（Win1
 所以从资源管理器启动永远不会闪黑框。
 
 JSON 输出**只走 stdout**（警告、进度、"已强制关闭 N 个句柄"这类说明全部走 stderr），
-所以可以直接 `| ConvertFrom-Json`。`unresolved` 是"打不开、没被检查"的路径：
+所以可以直接 `| ConvertFrom-Json`。`unresolved` 是"打不开、没被检查"的路径；
+`handles` / `kind` 表示这个进程是"持有 N 个文件句柄"还是只有"模块映射"（`kind` 为 `handle` / `module`）；
+`actions` 是逐 PID 的动作明细（`closed` / `killed` / `skipped` / `failed` + 原因），
+脚本可以据此区分"被系统关键进程保护跳过"和"结束/关闭失败"；`dryRun` 在普通查询/动作里为 `false`：
 
 ```json
-{"processes":[{"pid":1234,"name":"foo.exe","user":"me","files":["C:\\x\\y.txt"]}],"unresolved":[],
+{"processes":[{"pid":1234,"name":"foo.exe","user":"me","handles":2,"kind":"handle","files":["C:\\x\\y.txt"]}],
+ "unresolved":[],
  "handlesQueryOk":true,"processesQueryOk":true,"closedHandles":0,"failedHandles":0,
- "killedProcesses":0,"failedProcesses":0,"skippedProcesses":0}
+ "killedProcesses":0,"failedProcesses":0,"skippedProcesses":0,"dryRun":false,
+ "actions":[{"pid":1234,"result":"killed","reason":""}]}
 ```
 
 `handlesQueryOk` / `processesQueryOk` 为 `false` 时表示枚举失败（结果不可信，可试 `--elevate`）——
 这正是本工具刻意区分"查不到"和"没有占用"的地方，脚本应据此决定是否相信空列表。
 `--delete` 的 JSON 形如
-`{"action":"delete","paths":2,"scheduledReboot":false,"success":true,"deleted":2,"failed":0,"failures":[]}`，
+`{"action":"delete","paths":2,"skippedMissing":0,"scheduledReboot":false,"dryRun":false,"success":true,"deleted":2,"failed":0,"failures":[]}`，
+`skippedMissing` 是"删除前就已经不存在、因此跳过"的路径数；
 `--delete-reboot` 则 `action` 为 `deleteReboot`、`scheduledReboot` 为 `true`。
+
+**`--dry-run` 的 JSON** 是独立结构（新开关，只描述"计划"，不写 `success`/`deleted` 这类"已经发生"的字段）：
+
+```json
+{"dryRun":true,
+ "actions":[{"action":"unlock","pid":1234,"name":"foo.exe","handles":2,"closable":2,"stale":0,"unverifiable":0,"result":"closable","reason":"复核通过，会关掉这些句柄"},
+            {"action":"kill","pid":1234,"name":"foo.exe","result":"ok","reason":"可以结束"}],
+ "delete":[{"path":"C:\\x\\y.txt","verdict":"blocked","message":"被占用：真动作会先询问并强制关闭占用者的句柄"}],
+ "skippedMissing":0}
+```
+
+`verdict` 取值：`deletable`（预计能删）/ `blocked`（被占用，真动作会先确认再强制关句柄）/
+`failed`（权限、只读属性或映射，预计删不掉）/ `missing`（本来就不存在）。
 
 > ⚠️ **PowerShell 用户注意**：这个 exe 是 Windows 子系统（为了双击不闪黑框），
 > PowerShell 7 会把它判定为图形程序 —— `& .\FileLocksmith.exe f.txt --json` 这种写法
@@ -346,12 +383,13 @@ Win11 的「发送到」在**一级菜单**里，比传统 verb 少点一步。
    （编译器与 CI 都抓不到）。计划把它抽成纯函数（输入：新请求/结果到达，输出：是否渲染/是否重扫）
    并加进 CI 用例。
 8. **运行时验证**：开发沙箱是 Linux(aarch64)，编不出也跑不了 Windows 程序，所以真机验证
-   由两处承担 —— CI 的 `windows-2022` job（19 个端到端用例）与真机一键自测
+   由两处承担 —— CI 的 `windows-2022` job（21 个端到端用例）与真机一键自测
    （2026-10-10 在 Windows 10 22H2 上跑通当时那套 11 个用例）。GUI 窗口的交互（点击、拖放）两者都覆盖不到，
    有问题请提 issue。
 9. **扫描期间关闭窗口要等扫描收尾**：2.4.0 起后台线程由主线程 `join()` 回收（避免线程跨 CRT 析构），
-   代价是扫描中关窗后进程会继续跑到这一轮结束（进程多/模块多时可能几十秒）。没有做"可中途取消"，
-   因为 `NtQueryObject` 的卡死只能靠跳杀线程处理，提前取消反而更容易踩到未定义行为。
+   代价是扫描中关窗后进程会继续跑到这一轮结束（进程多/模块多时可能几十秒）。2.6.0 起关窗前会先弹一次
+   确认并说明"要等这一轮结束才退出"，但**没有做"可中途取消"** —— `NtQueryObject` 的卡死只能靠跳杀线程处理，
+   提前取消反而更容易踩到未定义行为。
 10. **8.3 短路径（含 `~1`）可能匹配不到占用者**：占用匹配用的是内核路径字符串，而经 `~1` 短名打开的
     路径可能拿不到同样的名字。资源管理器拖入、右键菜单、正常手输都是长路径；如果你从脚本/环境变量
     （例如某些机器上的 `%TEMP%`）拿到短路径，请用长路径再试。测试脚本自己会先把工作目录展开成长路径。
@@ -369,7 +407,7 @@ Win11 的「发送到」在**一级菜单**里，比传统 verb 少点一步。
 | `release` | `ubuntu-latest` | 若 `VERSION` 对应的 tag 还不存在 → 创建 Release 并附上两个 exe；tag 已存在时检查 Release 附件是否齐全，不齐全直接失败 |
 
 **功能自测是真的端到端验证**，用例只有一份：`tools/run-local-tests.ps1`，CI 直接调用它
-（`-Exe out\FileLocksmith-x64.exe`），本地和 CI 不会再各写一套断言。一共 **19 个用例**：
+（`-Exe out\FileLocksmith-x64.exe`），本地和 CI 不会再各写一套断言。一共 **21 个用例**：
 
 1. `--version` 正常、退出码 0；
 2. 检出占用者（本进程用 `FileShare::None` 独占打开临时文件 → 断言输出里有该 PID）；
@@ -389,7 +427,9 @@ Win11 的「发送到」在**一级菜单**里，比传统 verb 少点一步。
 16. 只重定向 stderr 时中文诊断不能丢（UTF-8 落盘）；
 17. 资源管理器多选转发：已开窗口把后续路径**追加**进同一个检查（标题显示 2 个路径、转发实例退出码 0；无交互桌面的环境跳过）；
 18. `--delete` 部分成功：文本模式报出"已删除 X/N"，并提示 `--delete-reboot` 是重启后永久删除、不可还原；
-19. `--wait`：未占用时立即返回 0；被占用时按 `--timeout` 返回 1（轮询先做廉价占用探测，不再每 200ms 全量枚举句柄表）。
+19. `--wait`：未占用时立即返回 0；被占用时按 `--timeout` 返回 1（轮询先做廉价占用探测，不再每 200ms 全量枚举句柄表）；
+20. `--dry-run` 预演**零副作用**：占用进程仍在、文件仍被占用、文件未被删除，输出含"[预演]"，`--delete --dry-run --json` 带 `"dryRun":true`；
+21. JSON 只增字段：`process.handles`/`kind`、顶层 `actions`（含 result）、`--delete` 的 `skippedMissing`/`dryRun`。
 
 另有 `--version` 与 manifest / PE 兼容性断言（MSVC 与 MinGW 两个产物各一套，子系统版本严格 6.0）。
 
@@ -418,7 +458,7 @@ pwsh -ExecutionPolicy Bypass -File tools\run-local-tests.ps1 -Exe .\build\Releas
 powershell -ExecutionPolicy Bypass -File tools\run-local-tests.ps1 -Exe .\dist\FileLocksmith.exe
 ```
 
-脚本会自己造"被独占占用的文件"、起测试进程、跑 **19 个用例**（与 CI 同一份脚本），最后打印通过/失败/跳过数；
+脚本会自己造"被独占占用的文件"、起测试进程、跑 **21 个用例**（与 CI 同一份脚本），最后打印通过/失败/跳过数；
 全部通过退出码 0，有失败退出码 1。它只动自己起的测试进程和 `%TEMP%\fl-local-test`（或 `-WorkDir` 指定的目录）；
 右键菜单与「发送到」快捷方式是**先备份、跑完恢复**：原本没装就删掉，原本装了（哪怕指向别的 exe）就写回原值。
 
@@ -441,6 +481,7 @@ powershell -ExecutionPolicy Bypass -File tools\run-local-tests.ps1 -Exe .\dist\F
 | 等待解锁 | `FileLocksmith-x64.exe D:\test\locked.txt --wait --timeout 30000` | 你在另一个窗口按回车释放后，它打印"文件已解锁"；不释放则 30 秒后超时 |
 | 无效路径 | `FileLocksmith-x64.exe D:\nope.txt` | 警告 + "没有任何路径被成功检查"（不能说"没有占用"） |
 | 脚本友好 | `FileLocksmith-x64.exe D:\test\locked.txt --json \| ConvertFrom-Json` | 能解析成功，说明 stdout 里只有 JSON |
+| 预演 | 造占用后 `FileLocksmith-x64.exe D:\test\locked.txt --kill --dry-run` | 打印"[预演] …会结束哪些进程"，**占用进程仍活着、文件仍被占用**（零副作用） |
 | 提权 | `FileLocksmith-x64.exe --elevate D:\test\locked.txt` | UAC → 新控制台窗口，且"管理员权限: 是" |
 
 图形界面：
@@ -451,6 +492,19 @@ powershell -ExecutionPolicy Bypass -File tools\run-local-tests.ps1 -Exe .\dist\F
   保持该窗口打开，把第二个文件拖到 exe 图标上应合并进已有窗口（而不是新开）；
   若无效请回报系统版本 —— 退路是「文件 → 检查文件…」；
 - 「文件 → 检查文件…（Ctrl+O）/ 检查文件夹…」能选多选文件；
+- **粘贴路径（Ctrl+V）**：把一行或多行路径（也可带引号）复制到剪贴板，在窗口里按 Ctrl+V，
+  应追加进当前检查；贴进非路径文本时应提示"没有可识别的路径"而不是崩溃；
+- **列头排序（B1）**：选结果多的场景点各列列头，行应按该列排序、表头显示升降序箭头，
+  再点同一列切换方向；排序后原来选中的进程仍处于选中状态；
+- **检查内容可见（B2）**：多选 2+ 个路径后，副标题应显示「首个路径（等 N 个路径）」，
+  悬停副标题能看到完整列表；「文件 → 查看检查内容…」列出全部；把 1 个不存在的路径混进检查，
+  状态栏应给出该路径示例，「文件 → 查看未检查的路径…」列出完整清单；
+- **复制诊断信息（B5）**：「帮助 → 复制诊断信息」后状态栏提示"已复制"，粘到记事本应含版本/系统/管理员/
+  集成状态与当前路径、结果计数；
+- **扫描中关窗（B4）**：拖入一堆路径趁"正在扫描…"未结束时点关闭 → 应弹一条确认说明
+  "要等这一轮扫描结束才退出"；点「否」窗口保留，点「是」窗口消失但进程稍后才退出；
+- **右键菜单（B6）**：结果行右键应有「打开检查的文件位置」与「打开进程所在位置」两项且行为不同
+  （前者定位被检查的文件，后者在资源管理器里选中该进程的 exe）；
 - **资源管理器多选**：选中 2 个文件右键 →「什么正在占用这个文件？」，2 个路径都应该出现在**同一个窗口**里
   （标题显示"2 个路径"）；资源管理器按 `MultiSelectModel=Player` 每个文件起一个进程，后续实例把路径
   **追加**进已开窗口。再右键一个文件也会追加，想重新开始一次检查请用拖放 /「检查文件…」（替换语义）；
@@ -468,7 +522,8 @@ powershell -ExecutionPolicy Bypass -File tools\run-local-tests.ps1 -Exe .\dist\F
 
 ### 反馈问题时请带上
 
-1. `FileLocksmith-x64.exe --version` 的完整输出（含系统版本与是否管理员）；
+1. `FileLocksmith-x64.exe --version` 的完整输出（含系统版本与是否管理员），
+   或者 GUI「帮助 → 复制诊断信息」粘贴出来的内容（2.6.0 起）；
 2. 你执行的完整命令 / 在界面上点的按钮；
 3. 看到的现象（报错文字、截图）；
 4. 如果是一键脚本失败，直接把脚本输出的**全部内容**贴出来。

@@ -25,6 +25,7 @@ see what's holding a file, kill the process, force-unlock it, or delete it. ~550
 | `FileLocksmith.exe app.lnk --kill` | kill **all running instances** of that app plus their children (the Chrome / VS Code case; same-named exe instances are included) |
 | `FileLocksmith.exe report.docx --delete` | delete it (to the Recycle Bin; asks before force-closing handles) |
 | `FileLocksmith.exe report.docx --delete --no-unlock` | same, but never closes anyone else's handles |
+| `FileLocksmith.exe report.docx --kill --dry-run` | **rehearsal**: print which processes would be killed / handles closed / paths fail — **without doing anything** (zero side effects) |
 | `FileLocksmith.exe --register` | add an Explorer context-menu entry (HKCU, no admin needed) |
 
 > Passing a **directory** recurses into every file under it. `--unlock` / `--kill` on a directory
@@ -39,6 +40,15 @@ Everything else: `FileLocksmith.exe --help`.
 
 - Culprit list: process / PID / user / how it holds the file (`handle ×N` or `module mapping`) / files,
   with multi-select and a right-click menu;
+- **Click a column header to sort** (click again to toggle ascending/descending; the active column shows an
+  arrow, survives rescans, and the selection is kept by PID);
+- **Paste paths (Ctrl+V / File → Paste paths from clipboard)**: paste paths from build logs, Explorer's
+  "Copy as path", or chat text — split by line, outer quotes tolerated, appended to the current check;
+- **See what is being checked**: with multiple paths the subtitle shows "first path (and N more)", the full
+  list is in the hover tooltip and File → View checked paths…; unreadable paths are no longer just a number —
+  the status bar names one or two and File → View unchecked paths… lists them all;
+- **Help → Copy diagnostics**: one click puts version/OS/elevation/integration state plus the current paths
+  and result counts on the clipboard (paste it into a bug report);
 - `Force unlock`: close other processes' file handles without killing them (with a risk prompt; scoped to the
   selection; every handle is re-checked before closing, reused/stale handle values are skipped);
 - `Delete`: up to three confirmations (delete → force-close handles → delete on reboot) — works on locked files;
@@ -46,7 +56,9 @@ Everything else: `FileLocksmith.exe --help`.
 - Drop a `.lnk` / `.exe`: expand **all running instances** of that app plus their children and kill them in one go
   (a shortcut's launch arguments do not participate in matching, so same-named instances are included; rows carry the PID);
 - Explorer context menu + "Send to" entry; **drag & drop works in elevated mode too** (since 2.0.4);
+  the right-click menu can also open **the process's own location** (distinct from "Open checked file location");
 - Action results (how many processes killed / handles closed / paths deleted) stay visible in the status bar;
+- **Closing the window during a scan now asks once** and explains that it waits for the current scan to finish;
 - Remembers window position/size and column widths; a saved position on a now-missing monitor falls back to default;
 - No config file, no logs, no telemetry.
 
@@ -65,7 +77,7 @@ build-msvc.bat        :: Windows + VS 2022
 cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=toolchain-mingw.cmake -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ```
 
-## Local tests (the same 19 cases as CI)
+## Local tests (the same 21 cases as CI)
 
 ```powershell
 # run from the repo root; the built exe lives under build\Release\ or dist\ (no exe in the repo)
@@ -79,7 +91,8 @@ pwsh -ExecutionPolicy Bypass -File tools\run-local-tests.ps1 -Exe .\build\Releas
   unsaved data — you get a confirmation, but it's your call;
 - Killing a process is a hard kill; there is no "save your work" graceful shutdown;
 - The GUI has no automated tests (CI covers the CLI paths only) — report drag & drop / button issues as an issue;
-- Closing the window during a scan waits for that scan to finish (can be tens of seconds on busy machines).
+- Closing the window during a scan asks once, but still waits for that scan to finish (can be tens of seconds on
+  busy machines; the window disappears first). Cancelling mid-scan is not supported.
 
 ## More
 

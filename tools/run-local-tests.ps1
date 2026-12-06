@@ -629,6 +629,78 @@ try {
         else { Write-Ok '未占用立即返回 0；被占用按 timeout 返回 1' }
         Remove-Item -LiteralPath $waitFree -Force -ErrorAction SilentlyContinue
     }
+
+    # --- 用例 20：--dry-run 预演零副作用（不关句柄 / 不结束进程 / 不删文件）---
+    Write-Case '用例 20 / --dry-run 预演：只打印计划，零副作用'
+    if ($SkipHandleTests) {
+        Write-Skip '当前环境跳过依赖句柄枚举的 --dry-run 用例'
+    } else {
+        $dryFile = Join-Path $script:Work 'dry-run.txt'
+        Set-Content -LiteralPath $dryFile -Value 'x' -Encoding ASCII
+        $locker = Start-Locker $dryFile
+        Start-Sleep -Seconds 3
+        $r = Invoke-FL @($dryFile, '--kill', '--dry-run', '--cli')
+        $alive = -not $locker.HasExited
+        $stillLocked = -not (Test-FileIsFree $dryFile)
+        Write-Host "  stdout: $($r.StdOut.Trim())"
+        Write-Host "  stderr: $($r.StdErr.Trim())"
+        $r2 = Invoke-FL @($dryFile, '--delete', '--dry-run', '--json', '--cli')
+        $parsed = $null
+        try { $parsed = $r2.StdOut.Trim() | ConvertFrom-Json } catch { }
+        Stop-Locker $locker
+        if ($r.ExitCode -ne 0) { Write-Bad "预演退出码 $($r.ExitCode)" }
+        elseif (-not $alive) { Write-Bad '预演把占用进程结束了（必须零副作用）' }
+        elseif (-not $stillLocked) { Write-Bad '预演把文件句柄关掉了（必须零副作用）' }
+        elseif ($r.StdOut -notmatch '预演') { Write-Bad '没有打印"[预演]"说明' }
+        elseif ($null -eq $parsed) { Write-Bad '--delete --dry-run --json 的 stdout 不是合法 JSON' }
+        elseif ($parsed.dryRun -ne $true) { Write-Bad '预演 JSON 缺少 "dryRun":true' }
+        elseif (-not (Test-Path -LiteralPath $dryFile)) { Write-Bad '预演把文件删掉了（必须零副作用）' }
+        else { Write-Ok '预演只打印计划：进程仍在、文件仍被占用且未被删除，JSON dryRun=true' }
+        Remove-Item -LiteralPath $dryFile -Force -ErrorAction SilentlyContinue
+    }
+
+    # --- 用例 21：JSON 的"动作明细 + 占用方式"（A3 只增字段）---
+    Write-Case '用例 21 / JSON 的 handles/kind、actions、skippedMissing'
+    if ($SkipHandleTests) {
+        Write-Skip '当前环境跳过依赖句柄枚举的 JSON 明细用例'
+    } else {
+        $jsonFile = Join-Path $script:Work 'json-detail.txt'
+        Set-Content -LiteralPath $jsonFile -Value 'x' -Encoding ASCII
+        $locker = Start-Locker $jsonFile
+        Start-Sleep -Seconds 3
+        $r = Invoke-FL @($jsonFile, '--json', '--cli')
+        $parsed = $null
+        try { $parsed = $r.StdOut.Trim() | ConvertFrom-Json } catch { }
+        Write-Host "  查询 stdout: $($r.StdOut.Trim())"
+        $row = $null
+        if ($null -ne $parsed -and @($parsed.processes).Count -gt 0) { $row = @($parsed.processes)[0] }
+        $r2 = Invoke-FL @($jsonFile, '--kill', '--json', '--cli')
+        $killed = $null
+        try { $killed = $r2.StdOut.Trim() | ConvertFrom-Json } catch { }
+        Write-Host "  --kill stdout: $($r2.StdOut.Trim())"
+        Stop-Locker $locker
+
+        $deleteFile = Join-Path $script:Work 'json-detail-delete.txt'
+        $missingFile = Join-Path $script:Work 'json-detail-missing.txt'
+        Set-Content -LiteralPath $deleteFile -Value 'x' -Encoding ASCII
+        $r3 = Invoke-FL @($deleteFile, $missingFile, '--delete', '--json', '--cli')
+        $deleted = $null
+        try { $deleted = $r3.StdOut.Trim() | ConvertFrom-Json } catch { }
+        Write-Host "  --delete stdout: $($r3.StdOut.Trim())"
+
+        if ($r.ExitCode -ne 0) { Write-Skip '句柄枚举不可用，无法断言 JSON 明细（受限环境）' }
+        elseif ($null -eq $parsed) { Write-Bad '查询 JSON 不合法' }
+        elseif ($null -eq $row) { Write-Bad '没有报出占用进程' }
+        elseif ($null -eq $row.handles -or $row.handles -lt 1) { Write-Bad 'process 缺少 handles 字段（或为 0）' }
+        elseif ($row.kind -ne 'handle') { Write-Bad "kind 应为 handle，实际 '$($row.kind)'" }
+        elseif ($null -eq $killed -or @($killed.actions).Count -lt 1) { Write-Bad '--kill JSON 缺少 actions 明细' }
+        elseif ($killed.actions[0].result -ne 'killed') { Write-Bad "actions[0].result 应为 killed，实际 '$($killed.actions[0].result)'" }
+        elseif ($null -eq $deleted -or $null -eq $deleted.skippedMissing) { Write-Bad '--delete JSON 缺少 skippedMissing 字段' }
+        elseif ($deleted.skippedMissing -ne 1) { Write-Bad "skippedMissing 应为 1，实际 '$($deleted.skippedMissing)'" }
+        elseif ($deleted.dryRun -ne $false) { Write-Bad '普通 --delete JSON 的 dryRun 应为 false' }
+        else { Write-Ok 'process.handles/kind、actions、skippedMissing 都出现在 JSON 里' }
+        Remove-Item -LiteralPath $deleteFile -Force -ErrorAction SilentlyContinue
+    }
 }
 finally {
     Restore-Integration
