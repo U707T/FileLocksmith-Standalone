@@ -21,6 +21,26 @@ namespace gui::detail
         SetWindowTextW(ui().status, text.c_str());
     }
 
+    namespace
+    {
+        // 副标题的悬停提示：多路径时副标题只显示首个路径（SS_ENDELLIPSIS 会把长串截掉），
+        // 完整列表放在这里，同时「文件 → 查看检查内容…」也有完整列表（B2）。
+        void update_subline_tooltip(const std::wstring& text)
+        {
+            ui().subline_tip = text;
+            if (ui().tooltip == nullptr || ui().window == nullptr || ui().subline == nullptr)
+            {
+                return;
+            }
+            TOOLINFOW info{};
+            info.cbSize = sizeof(info);
+            info.hwnd = ui().window;
+            info.uId = reinterpret_cast<UINT_PTR>(ui().subline);
+            info.lpszText = const_cast<wchar_t*>(ui().subline_tip.c_str());
+            SendMessageW(ui().tooltip, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&info));
+        }
+    }
+
     void update_header()
     {
         std::wstring headline;
@@ -29,7 +49,7 @@ namespace gui::detail
         if (ui().paths.empty())
         {
             headline = L"拖入文件或文件夹开始检查";
-            subline = L"支持 .lnk / .exe（展开该程序的所有运行实例与子进程）；也可以按 Ctrl+O 选择文件";
+            subline = L"支持 .lnk / .exe（展开该程序的所有运行实例与子进程）；也可以按 Ctrl+O 选择文件，或 Ctrl+V 粘贴路径";
         }
         else if (ui().paths.size() == 1)
         {
@@ -39,7 +59,10 @@ namespace gui::detail
         else
         {
             headline = L"正在检查 " + std::to_wstring(ui().paths.size()) + L" 个路径";
-            subline = join(ui().paths, L"    ");
+            // 多路径不再把全部路径拼成一长串：一串路径会被 SS_ENDELLIPSIS 从中间截掉，
+            // 用户反而看不出到底在查什么。副标题只显示首个路径，完整列表见悬停提示与
+            // 「文件 → 查看检查内容…」。
+            subline = ui().paths[0] + L"（等 " + std::to_wstring(ui().paths.size()) + L" 个路径）";
         }
 
         if (app::is_process_elevated())
@@ -49,6 +72,11 @@ namespace gui::detail
 
         SetWindowTextW(ui().headline, headline.c_str());
         SetWindowTextW(ui().subline, subline.c_str());
+
+        // 悬停副标题看完整路径列表：空窗口时给快捷键提示，有路径时一行一个。
+        update_subline_tooltip(ui().paths.empty()
+                                   ? std::wstring(L"把文件/文件夹拖进窗口；Ctrl+O 选择文件；Ctrl+V 粘贴路径（每行一个，也支持带引号）")
+                                   : join(ui().paths, L"\r\n"));
 
         // 标题：一个路径时直接显示文件名（比"N 个路径"有信息量），空的时候保留标语
         std::wstring title = L"FileLocksmith";
@@ -778,6 +806,20 @@ namespace gui::detail
             info.lpszText = const_cast<wchar_t*>(kButtonSpec[i].tip);
             SendMessageW(ui().tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&info));
         }
+
+        // 副标题的悬停提示（完整路径列表，B2）：文本会在 update_header 里更新，
+        // 这里只注册工具并允许长路径换行显示。
+        if (ui().subline != nullptr)
+        {
+            TOOLINFOW info{};
+            info.cbSize = sizeof(info);
+            info.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+            info.hwnd = parent;
+            info.uId = reinterpret_cast<UINT_PTR>(ui().subline);
+            info.lpszText = const_cast<wchar_t*>(L"");
+            SendMessageW(ui().tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&info));
+            SendMessageW(ui().tooltip, TTM_SETMAXTIPWIDTH, 0, static_cast<LPARAM>(scale(720)));
+        }
     }
 
     void update_button_states()
@@ -802,6 +844,10 @@ namespace gui::detail
         {
             EnableMenuItem(ui().file_menu, IDM_DELETE_FILES,
                            MF_BYCOMMAND | ((!busy && !ui().paths.empty()) ? MF_ENABLED : MF_GRAYED));
+            EnableMenuItem(ui().file_menu, IDM_SHOW_CHECKED_PATHS,
+                           MF_BYCOMMAND | (!ui().paths.empty() ? MF_ENABLED : MF_GRAYED));
+            EnableMenuItem(ui().file_menu, IDM_SHOW_UNRESOLVED_PATHS,
+                           MF_BYCOMMAND | (!ui().unresolved_paths.empty() ? MF_ENABLED : MF_GRAYED));
         }
         if (ui().tools_menu == nullptr)
         {
@@ -829,7 +875,12 @@ namespace gui::detail
         // 文件：只放"检查哪些文件"和"对当前检查做什么"
         AppendMenuW(file_menu, MF_STRING, IDM_ADD_FILES, L"检查文件…(&F)\tCtrl+O");
         AppendMenuW(file_menu, MF_STRING, IDM_ADD_FOLDER, L"检查文件夹…(&D)");
+        AppendMenuW(file_menu, MF_STRING, IDM_PASTE_PATHS, L"从剪贴板粘贴路径(&V)\tCtrl+V");
         AppendMenuW(file_menu, MF_STRING, IDM_APPEND_FILES, L"追加文件到当前检查…(&A)\tCtrl+Shift+O");
+        AppendMenuW(file_menu, MF_SEPARATOR, 0, nullptr);
+        // B2：多路径时副标题会被截断、打不开的路径只有数字 —— 这两个入口给完整列表
+        AppendMenuW(file_menu, MF_STRING, IDM_SHOW_CHECKED_PATHS, L"查看检查内容…(&L)");
+        AppendMenuW(file_menu, MF_STRING, IDM_SHOW_UNRESOLVED_PATHS, L"查看未检查的路径…(&U)");
         AppendMenuW(file_menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(file_menu, MF_STRING, IDM_DELETE_FILES, L"删除检查的文件…(&E)");
         AppendMenuW(file_menu, MF_SEPARATOR, 0, nullptr);
@@ -843,6 +894,8 @@ namespace gui::detail
         AppendMenuW(tools_menu, MF_STRING, IDM_INSTALL_SENDTO, L"添加到「发送到」菜单(&S)");
         AppendMenuW(tools_menu, MF_STRING, IDM_OPEN_SENDTO, L"打开「发送到」文件夹(&O)");
 
+        AppendMenuW(help_menu, MF_STRING, IDM_COPY_DIAGNOSTICS, L"复制诊断信息(&D)");
+        AppendMenuW(help_menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(help_menu, MF_STRING, IDM_ABOUT, L"关于 FileLocksmith(&A)");
         AppendMenuW(help_menu, MF_STRING, IDM_HOMEPAGE, L"项目主页 (GitHub)(&H)");
 
@@ -900,5 +953,79 @@ namespace gui::detail
             std::wstring(L"「发送到」: ") + (shell_integration::is_sendto_installed() ? L"已添加" : L"未添加") + L"\n\n"
             L"https://github.com/U707T/FileLocksmith-Standalone";
         MessageBoxW(ui().window, text.c_str(), L"关于 FileLocksmith", MB_OK | MB_ICONINFORMATION);
+    }
+
+    namespace
+    {
+        // 对话框/剪贴板里的路径列表：一行一个，超出上限只报数量（避免 MessageBox 塞爆）。
+        std::wstring list_for_dialog(const std::vector<std::wstring>& paths, size_t max_shown)
+        {
+            std::wstring text;
+            const size_t shown = std::min(paths.size(), max_shown);
+            for (size_t i = 0; i < shown; ++i)
+            {
+                text += L"  " + paths[i] + L"\n";
+            }
+            if (paths.size() > shown)
+            {
+                text += L"  …还有 " + std::to_wstring(paths.size() - shown) + L" 个\n";
+            }
+            return text;
+        }
+    }
+
+    void show_checked_paths()
+    {
+        if (ui().paths.empty())
+        {
+            set_status(L"当前没有正在检查的路径。");
+            return;
+        }
+
+        const std::wstring text = L"正在检查 " + std::to_wstring(ui().paths.size()) + L" 个路径：\n\n" +
+                                  list_for_dialog(ui().paths, 40);
+        MessageBoxW(ui().window, text.c_str(), L"检查内容", MB_OK | MB_ICONINFORMATION);
+    }
+
+    void show_unresolved_paths()
+    {
+        if (ui().unresolved_paths.empty())
+        {
+            set_status(L"所有路径都已成功检查（没有打不开的路径）。");
+            return;
+        }
+
+        const std::wstring text = L"有 " + std::to_wstring(ui().unresolved_paths.size()) +
+                                  L" 个路径打不开（不存在 / 没权限 / 不是本地对象），实际没有被检查：\n\n" +
+                                  list_for_dialog(ui().unresolved_paths, 40);
+        MessageBoxW(ui().window, text.c_str(), L"未检查的路径", MB_OK | MB_ICONWARNING);
+    }
+
+    void copy_diagnostics()
+    {
+        // B5：反馈问题时要求贴 --version 等环境信息，以前只能手抄 —— 这里一次复制全。
+        // 内容只含本机环境、集成状态与当前检查的路径/计数，不含任何凭据。
+        std::wstring text = L"FileLocksmith " + app::to_wstring(FL_VERSION_STRING) + L"\n";
+        text += L"运行环境: " + app::os_friendly_name() + L" (" + app::os_version_string() + L")\n";
+        text += std::wstring(L"管理员权限: ") + (app::is_process_elevated() ? L"是" : L"否") + L"\n";
+        text += std::wstring(L"右键菜单: ") + (shell_integration::is_context_menu_installed() ? L"已添加" : L"未添加") + L"\n";
+        text += std::wstring(L"「发送到」: ") + (shell_integration::is_sendto_installed() ? L"已添加" : L"未添加") + L"\n";
+        text += L"\n检查路径: " + std::to_wstring(ui().paths.size()) + L" 个\n";
+        text += list_for_dialog(ui().paths, 10);
+        text += L"占用进程: " + std::to_wstring(ui().results.size()) + L" 个；可关闭的文件句柄: " +
+                std::to_wstring(ui().handles.size()) + L" 个\n";
+        text += L"未检查（打不开）的路径: " + std::to_wstring(ui().unresolved_paths.size()) + L" 个\n";
+        text += list_for_dialog(ui().unresolved_paths, 10);
+        text += std::wstring(L"结果状态: ") +
+                (ui().result_valid ? L"有效" : (is_search_busy() ? L"扫描中" : L"无效/未检查")) + L"\n";
+
+        if (copy_to_clipboard(text))
+        {
+            set_status(L"已复制诊断信息到剪贴板（" + std::to_wstring(text.size()) + L" 字符）。");
+        }
+        else
+        {
+            set_status(L"复制失败：剪贴板正被其它程序占用，请稍后重试。");
+        }
     }
 }

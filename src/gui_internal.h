@@ -45,12 +45,17 @@ namespace gui::detail
     constexpr int IDM_ADD_FILES = 2009;
     constexpr int IDM_APPEND_FILES = 2012;
     constexpr int IDM_ADD_FOLDER = 2010;
+    constexpr int IDM_PASTE_PATHS = 2013;
+    constexpr int IDM_SHOW_CHECKED_PATHS = 2014;
+    constexpr int IDM_SHOW_UNRESOLVED_PATHS = 2015;
+    constexpr int IDM_COPY_DIAGNOSTICS = 2016;
     constexpr int IDM_LIST_KILL = 2100;
     constexpr int IDM_LIST_LOCATE = 2101;
     constexpr int IDM_LIST_COPY_EXE = 2102;
     constexpr int IDM_LIST_COPY_PID = 2103;
     constexpr int IDM_LIST_COPY_ROW = 2104;
     constexpr int IDM_LIST_SELECT_ALL = 2105;
+    constexpr int IDM_LIST_OPEN_PROCESS_LOCATION = 2106;
     constexpr int IDM_DELETE_FILES = 2011;
     constexpr UINT_PTR DROP_SUBCLASS_ID = 1;
     struct ButtonSpec
@@ -138,6 +143,11 @@ namespace gui::detail
         // 破坏性动作的结果说明（"已结束 N 个进程"…）。动作之后紧接着就会重扫，
         // 重扫的"正在扫描…"会覆盖状态栏，所以先攒在这里，等扫描完成再一起显示。
         std::wstring action_note;
+        // 副标题的完整悬停提示（多路径时副标题只显示首个路径，完整列表在这里）。
+        std::wstring subline_tip;
+        // 结果列表的排序状态（B1）：-1 表示按扫描顺序（不排序）。
+        int sort_column = -1;
+        bool sort_ascending = true;
         bool closing = false;
         std::atomic<bool> worker_running { false };   // worker 或其完成消息尚未被主线程消费
         std::thread worker;
@@ -147,6 +157,8 @@ namespace gui::detail
         std::vector<ProcessResult> results;
         std::vector<LockedHandle> handles;
         std::vector<std::wstring> app_targets;
+        // 最近一次查询里"打不开、没被检查"的路径（B2：状态栏与「查看未检查的路径…」共用）
+        std::vector<std::wstring> unresolved_paths;
         bool handles_query_ok = false;
         bool processes_query_ok = false;
     };
@@ -162,6 +174,14 @@ namespace gui::detail
     void add_files_via_dialog(bool replace);
     void add_folder_via_dialog(bool replace);
     void add_sendto_menu();
+    // 从剪贴板读文本，按行解析成路径并追加进当前检查（A1；Ctrl+V）。
+    void paste_paths_from_clipboard();
+    // 「文件 → 查看检查内容…」：列出当前正在检查的全部路径（B2）。
+    void show_checked_paths();
+    // 「文件 → 查看未检查的路径…」：列出打不开、实际没被检查的路径（B2）。
+    void show_unresolved_paths();
+    // 「帮助 → 复制诊断信息」：About 段 + 当前检查状态写进剪贴板（B5）。
+    void copy_diagnostics();
     void apply_ui_font();
     // 按窗口 DPI 缩放布局常量（字体早就按 DPI 建了，布局此前是固定像素）
     int scale(int value);
@@ -193,6 +213,8 @@ namespace gui::detail
     LRESULT CALLBACK drop_subclass_proc(HWND hwnd, UINT message, WPARAM w_param, LPARAM l_param, UINT_PTR subclass_id, DWORD_PTR ref_data);
     void allow_unelevated_drop(HWND wnd);
     void fill_list();
+    // 点击列头排序（B1）：同一列再点一次切换升/降序，选中项按 PID 保持。
+    void sort_results_by_column(int column);
     HWND find_other_instance();
     void force_unlock();
     int icon_index_for(const std::wstring& path);
@@ -202,6 +224,8 @@ namespace gui::detail
     void kill_selected();
     void layout(HWND hwnd);
     void open_file_location();
+    // 右键「打开进程所在位置」：定位选中进程自己的 exe（B6），与"被检查文件"的定位区分开。
+    void open_process_location();
     bool pick_files(std::vector<std::wstring>& chosen);
     bool pick_folder(std::wstring& chosen);
     void resize_columns(int list_width);

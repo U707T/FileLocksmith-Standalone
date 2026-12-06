@@ -3,6 +3,30 @@
 
 namespace gui::detail
 {
+    namespace
+    {
+        // 状态栏里的"打不开的路径"示例：最多两个，末尾给完整列表的入口（B2）。
+        // 只给数量时用户不知道是哪个路径没被检查 —— 那可能正是他关心的那个。
+        std::wstring unresolved_examples(const std::vector<std::wstring>& paths)
+        {
+            std::wstring text;
+            const size_t shown = std::min<size_t>(paths.size(), 2);
+            for (size_t i = 0; i < shown; ++i)
+            {
+                if (!text.empty())
+                {
+                    text += L"、";
+                }
+                text += paths[i];
+            }
+            if (paths.size() > shown)
+            {
+                text += L" 等";
+            }
+            return text;
+        }
+    }
+
     HWND find_other_instance()
     {
         struct Context
@@ -82,7 +106,9 @@ namespace gui::detail
             ui().handles_query_ok = false;
             ui().processes_query_ok = false;
             ui().result_valid = false;
+            ui().unresolved_paths.clear();
             fill_list();
+            update_menu_state();
 
             if (ui().search_pending)
             {
@@ -109,7 +135,9 @@ namespace gui::detail
             ui().handles_query_ok = payload->locks.handles_query_ok;
             ui().processes_query_ok = payload->locks.processes_query_ok;
             ui().result_valid = false;
+            ui().unresolved_paths.clear();
             fill_list();
+            update_menu_state();
 
             if (!payload->error.empty())
             {
@@ -128,6 +156,9 @@ namespace gui::detail
         {
             ui().results = payload->locks.processes;
             ui().handles = payload->locks.handles;
+            // 路径模型就绪后才有一份可信的"未检查路径"清单：状态栏给示例，完整列表在
+            // 「文件 → 查看未检查的路径…」（B2）。
+            ui().unresolved_paths = payload->locks.unresolved_paths;
             ui().handles_query_ok = true;
             ui().processes_query_ok = true;
             ui().result_valid = true;
@@ -136,9 +167,13 @@ namespace gui::detail
             const auto unresolved = payload->locks.unresolved_paths.size();
             if (ui().results.empty())
             {
-                set_status(apply_action_note(unresolved == 0
-                                                 ? L"没有进程正在占用这些文件。"
-                                                 : L"没有进程占用 —— 但有 " + std::to_wstring(unresolved) + L" 个路径打不开（不存在或没权限），实际没有被检查。"));
+                set_status(apply_action_note(
+                    unresolved == 0
+                        ? L"没有进程正在占用这些文件。"
+                        : L"没有进程占用 —— 但有 " + std::to_wstring(unresolved) +
+                              L" 个路径打不开（不存在或没权限），实际没有被检查：" +
+                              unresolved_examples(payload->locks.unresolved_paths) +
+                              L"（文件 → 查看未检查的路径…）"));
             }
             else
             {
@@ -150,7 +185,9 @@ namespace gui::detail
                 }
                 if (unresolved > 0)
                 {
-                    text += L"；另有 " + std::to_wstring(unresolved) + L" 个路径打不开，已跳过";
+                    text += L"；另有 " + std::to_wstring(unresolved) + L" 个路径打不开，已跳过（" +
+                            unresolved_examples(payload->locks.unresolved_paths) +
+                            L"；文件 → 查看未检查的路径…）";
                 }
                 if (!app::is_process_elevated())
                 {
@@ -158,6 +195,7 @@ namespace gui::detail
                 }
                 set_status(apply_action_note(text));
             }
+            update_menu_state();
         }
 
         if (ui().search_pending)
@@ -316,6 +354,7 @@ namespace gui::detail
 
             case IDM_LIST_KILL: kill_selected(); return 0;
             case IDM_LIST_LOCATE: open_file_location(); return 0;
+            case IDM_LIST_OPEN_PROCESS_LOCATION: open_process_location(); return 0;
             case IDM_LIST_COPY_EXE: copy_selected(true, false, false); return 0;
             case IDM_LIST_COPY_PID: copy_selected(false, true, false); return 0;
             case IDM_LIST_COPY_ROW: copy_selected(false, false, true); return 0;
@@ -335,9 +374,13 @@ namespace gui::detail
             case IDM_ADD_FILES: add_files_via_dialog(true); return 0;
             case IDM_ADD_FOLDER: add_folder_via_dialog(true); return 0;
             case IDM_APPEND_FILES: add_files_via_dialog(false); return 0;
+            case IDM_PASTE_PATHS: paste_paths_from_clipboard(); return 0;
+            case IDM_SHOW_CHECKED_PATHS: show_checked_paths(); return 0;
+            case IDM_SHOW_UNRESOLVED_PATHS: show_unresolved_paths(); return 0;
             case IDM_DELETE_FILES: delete_checked_paths(); return 0;
             case IDM_REFRESH: start_search(); return 0;
             case IDM_ELEVATE: restart_elevated(); return 0;
+            case IDM_COPY_DIAGNOSTICS: copy_diagnostics(); return 0;
             case IDM_ABOUT: show_about(); return 0;
             case IDM_HOMEPAGE:
                 ShellExecuteW(ui().window, L"open", L"https://github.com/U707T/FileLocksmith-Standalone", nullptr, nullptr, SW_SHOWNORMAL);
@@ -478,6 +521,17 @@ namespace gui::detail
                 break;
             }
 
+            if (header->code == LVN_COLUMNCLICK)
+            {
+                // B1：点击列头排序；同一列再点切换升/降序，选中项按 PID 保持。
+                auto* column_click = reinterpret_cast<NMLISTVIEW*>(l_param);
+                if (column_click != nullptr)
+                {
+                    sort_results_by_column(column_click->iSubItem);
+                }
+                return 0;
+            }
+
             if (header->code == NM_DBLCLK)
             {
                 open_file_location();
@@ -522,6 +576,23 @@ namespace gui::detail
 
         case WM_CLOSE:
         {
+            // 扫描中关窗只是"静默等待"：窗口先消失，进程还要等这一轮扫描跑完
+            //（进程多/模块多时可能几十秒），用户会以为"关了又没关"。关之前确认一次，
+            // 让等待变透明（B4）；不改变"不能中途取消"的既有取舍。
+            if (!ui().closing && is_search_busy())
+            {
+                const auto elapsed = ui().searching ? (GetTickCount() - ui().busy_started) / 1000 : 0;
+                const std::wstring question =
+                    L"正在扫描系统句柄（已 " + std::to_wstring(elapsed) + L" 秒）。\n\n"
+                    L"关闭窗口会等这一轮扫描结束才退出（进程多、模块多时可能几十秒），\n"
+                    L"这期间窗口会先消失。\n\n仍要关闭吗？";
+                if (MessageBoxW(hwnd, question.c_str(), L"正在扫描 — 关闭窗口",
+                                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES)
+                {
+                    return 0;
+                }
+            }
+
             // 记住窗口位置/大小与列宽（同类工具都会记）
             ui().closing = true;
             ui().post_target.store(nullptr);
@@ -732,6 +803,7 @@ namespace gui
             { FVIRTKEY, VK_DELETE, IDM_LIST_KILL },
             { FVIRTKEY | FCONTROL, 'O', IDM_ADD_FILES },
             { FVIRTKEY | FCONTROL | FSHIFT, 'O', IDM_APPEND_FILES },
+            { FVIRTKEY | FCONTROL, 'V', IDM_PASTE_PATHS },
             { FVIRTKEY | FCONTROL, 'C', IDM_LIST_COPY_ROW },
             { FVIRTKEY | FCONTROL, 'A', IDM_LIST_SELECT_ALL },
         };

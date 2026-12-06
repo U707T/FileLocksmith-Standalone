@@ -17,6 +17,130 @@ namespace gui::detail
             return present;
         }
 
+        bool read_clipboard_text(std::wstring& text)
+        {
+            // 剪贴板可能正被别的程序（剪贴板管理器 / 输入法）短暂占用：重试几次再放弃。
+            for (int attempt = 0; attempt < 5; ++attempt)
+            {
+                if (!OpenClipboard(ui().window))
+                {
+                    Sleep(20);
+                    continue;
+                }
+
+                bool ok = false;
+                if (IsClipboardFormatAvailable(CF_UNICODETEXT))
+                {
+                    if (HANDLE data = GetClipboardData(CF_UNICODETEXT))
+                    {
+                        if (const wchar_t* raw = static_cast<const wchar_t*>(GlobalLock(data)))
+                        {
+                            text.assign(raw);
+                            GlobalUnlock(data);
+                            ok = true;
+                        }
+                    }
+                }
+                CloseClipboard();
+                return ok;
+            }
+            return false;
+        }
+
+        std::wstring trim_whitespace(const std::wstring& text)
+        {
+            size_t begin = 0;
+            size_t end = text.size();
+            while (begin < end &&
+                   (text[begin] == L' ' || text[begin] == L'\t' || text[begin] == L'\r' || text[begin] == L'\n'))
+            {
+                ++begin;
+            }
+            while (end > begin &&
+                   (text[end - 1] == L' ' || text[end - 1] == L'\t' || text[end - 1] == L'\r' || text[end - 1] == L'\n'))
+            {
+                --end;
+            }
+            return text.substr(begin, end - begin);
+        }
+
+        std::wstring strip_quotes(std::wstring text)
+        {
+            text = trim_whitespace(text);
+            if (text.size() >= 2)
+            {
+                const wchar_t first = text.front();
+                const wchar_t last = text.back();
+                if ((first == L'"' && last == L'"') || (first == L'\'' && last == L'\''))
+                {
+                    text = trim_whitespace(text.substr(1, text.size() - 2));
+                }
+            }
+            return text;
+        }
+
+        // 剪贴板文本 → 路径列表（A1）：
+        //   * 按行切分（\r\n / \n / \r），兼容资源管理器「复制为路径」的带引号多行；
+        //   * 去掉外层引号与首尾空白；
+        //   * 兼容 `;` 分隔（环境变量风格）：只在整行不是一个已经存在的路径时才切，
+        //     避免把文件名里合法带分号的单个路径拆坏。
+        std::vector<std::wstring> parse_clipboard_paths(const std::wstring& text)
+        {
+            std::vector<std::wstring> paths;
+            auto add = [&](const std::wstring& candidate) {
+                std::wstring path = strip_quotes(candidate);
+                if (!path.empty())
+                {
+                    paths.push_back(std::move(path));
+                }
+            };
+
+            std::wstring line;
+            auto flush = [&]() {
+                std::wstring current = strip_quotes(line);
+                line.clear();
+                if (current.empty())
+                {
+                    return;
+                }
+                if (GetFileAttributesW(current.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                    current.find(L';') != std::wstring::npos)
+                {
+                    size_t start = 0;
+                    while (start <= current.size())
+                    {
+                        const size_t end = current.find(L';', start);
+                        const std::wstring part = end == std::wstring::npos ? current.substr(start)
+                                                                            : current.substr(start, end - start);
+                        add(part);
+                        if (end == std::wstring::npos)
+                        {
+                            break;
+                        }
+                        start = end + 1;
+                    }
+                }
+                else
+                {
+                    add(current);
+                }
+            };
+
+            for (wchar_t ch : text)
+            {
+                if (ch == L'\r' || ch == L'\n')
+                {
+                    flush();
+                }
+                else if (ch != L'\uFEFF')   // 有些程序复制文本时带 BOM
+                {
+                    line.push_back(ch);
+                }
+            }
+            flush();
+            return paths;
+        }
+
         std::wstring describe_failures(const std::vector<DeleteFailure>& failures, size_t max_shown)
         {
             std::wstring text;
@@ -636,6 +760,35 @@ namespace gui::detail
         }
     }
 
+    void open_process_location()
+    {
+        if (!ensure_result_action(L"打开进程所在位置"))
+        {
+            return;
+        }
+
+        // 与「打开检查的文件位置」区分：这里定位的是选中进程自己的 exe（B6）。
+        const auto rows = selected_rows();
+        bool opened = false;
+        for (int row : rows)
+        {
+            const auto* process = result_at(row);
+            if (process == nullptr || process->image_path.empty())
+            {
+                continue;
+            }
+
+            std::wstring parameters = L"/select,\"" + process->image_path + L"\"";
+            ShellExecuteW(ui().window, L"open", L"explorer.exe", parameters.c_str(), nullptr, SW_SHOWNORMAL);
+            opened = true;
+        }
+
+        if (!opened)
+        {
+            set_status(L"选中的行里没有可定位的进程路径（拿不到镜像路径，可能是受保护进程）。");
+        }
+    }
+
     void copy_selected(bool exe_path, bool pid_only, bool whole_row)
     {
         if (!ensure_result_action(L"复制结果"))
@@ -735,7 +888,10 @@ namespace gui::detail
 
         const UINT state = (result_actions_enabled && has_selection) ? MF_ENABLED : MF_GRAYED;
         AppendMenuW(menu, MF_STRING | state, IDM_LIST_KILL, L"结束选中的进程(&K)");
-        AppendMenuW(menu, MF_STRING | state, IDM_LIST_LOCATE, L"打开所在位置(&L)");
+        // 「文件」与「进程」两个位置分开写清楚：以前只有"打开所在位置"，用户分不清
+        // 定位的是被检查的文件还是进程自己的 exe（B6）。
+        AppendMenuW(menu, MF_STRING | state, IDM_LIST_LOCATE, L"打开检查的文件位置(&L)");
+        AppendMenuW(menu, MF_STRING | state, IDM_LIST_OPEN_PROCESS_LOCATION, L"打开进程所在位置(&E)");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING | state, IDM_LIST_COPY_EXE, L"复制进程路径(&P)");
         AppendMenuW(menu, MF_STRING | state, IDM_LIST_COPY_PID, L"复制 PID(&I)");
@@ -835,6 +991,27 @@ namespace gui::detail
         {
             add_paths({ chosen }, replace);
         }
+    }
+
+    void paste_paths_from_clipboard()
+    {
+        std::wstring text;
+        if (!read_clipboard_text(text))
+        {
+            set_status(L"粘贴失败：剪贴板里没有文本，或正被其它程序占用（稍后再试一次）。");
+            return;
+        }
+
+        const auto paths = parse_clipboard_paths(text);
+        if (paths.empty())
+        {
+            set_status(L"剪贴板里没有可识别的路径（每行一个路径，也支持带引号或分号分隔）。");
+            return;
+        }
+
+        // 追加而不是替换：粘贴通常是为了在现有检查上补几个路径；想重新开始用拖放/检查文件。
+        add_paths(paths, /* replace */ false);
+        set_status(L"已从剪贴板追加 " + std::to_wstring(paths.size()) + L" 个路径（打不开的路径会在结果里列出）。");
     }
 
     void restart_elevated()

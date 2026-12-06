@@ -25,6 +25,7 @@ namespace gui::detail
             ui().handles_query_ok = false;
             ui().processes_query_ok = false;
             ui().result_valid = false;
+            ui().unresolved_paths.clear();
             if (ui().list != nullptr)
             {
                 ListView_DeleteAllItems(ui().list);
@@ -105,13 +106,97 @@ namespace gui::detail
         return true;
     }
 
-    void fill_list()
-    {        // 每个进程占了多少个句柄：0 个说明只是模块映射（文件被当成 DLL/EXE 加载）
-        std::map<DWORD, int> handle_counts;
-        for (const auto& handle : ui().handles)
+    namespace
+    {
+        // 列头排序（B1）的比较函数：主键相同时按 PID，保证每次重扫顺序稳定。
+        int compare_results(const ProcessResult& left, const ProcessResult& right, int column,
+                            const std::map<DWORD, int>& handle_counts)
         {
-            ++handle_counts[handle.pid];
+            int result = 0;
+            switch (column)
+            {
+            case COL_PROCESS:
+                result = _wcsicmp(left.name.c_str(), right.name.c_str());
+                break;
+            case COL_PID:
+                result = left.pid < right.pid ? -1 : (left.pid > right.pid ? 1 : 0);
+                break;
+            case COL_USER:
+                result = _wcsicmp(left.user.c_str(), right.user.c_str());
+                break;
+            case COL_KIND:
+            {
+                // 「占用方式」按句柄数排：0 个是模块映射
+                const int left_count = handle_counts.count(left.pid) != 0 ? handle_counts.at(left.pid) : 0;
+                const int right_count = handle_counts.count(right.pid) != 0 ? handle_counts.at(right.pid) : 0;
+                result = left_count < right_count ? -1 : (left_count > right_count ? 1 : 0);
+                break;
+            }
+            case COL_FILES:
+            {
+                const std::wstring left_files = join(left.files, L"; ");
+                const std::wstring right_files = join(right.files, L"; ");
+                result = _wcsicmp(left_files.c_str(), right_files.c_str());
+                break;
+            }
+            default:
+                break;
+            }
+            if (result == 0)
+            {
+                result = left.pid < right.pid ? -1 : (left.pid > right.pid ? 1 : 0);
+            }
+            return result;
         }
+
+        void sort_results_model()
+        {
+            if (ui().sort_column < 0 || ui().results.size() < 2)
+            {
+                return;
+            }
+            const int column = ui().sort_column;
+            const bool ascending = ui().sort_ascending;
+            const std::map<DWORD, int> handle_counts = count_handles_by_pid(ui().handles);
+            std::stable_sort(ui().results.begin(), ui().results.end(),
+                             [&](const ProcessResult& left, const ProcessResult& right) {
+                                 const int result = compare_results(left, right, column, handle_counts);
+                                 return ascending ? result < 0 : result > 0;
+                             });
+        }
+
+        void update_sort_header()
+        {
+            HWND header = ListView_GetHeader(ui().list);
+            if (header == nullptr)
+            {
+                return;
+            }
+            for (int i = 0; i < COLUMN_COUNT; ++i)
+            {
+                HDITEMW item{};
+                item.mask = HDI_FORMAT;
+                if (!Header_GetItem(header, i, &item))
+                {
+                    continue;
+                }
+                item.fmt &= ~(HDF_SORTUP | HDF_SORTDOWN);
+                if (i == ui().sort_column)
+                {
+                    item.fmt |= ui().sort_ascending ? HDF_SORTUP : HDF_SORTDOWN;
+                }
+                Header_SetItem(header, i, &item);
+            }
+        }
+    }
+
+    void fill_list()
+    {
+        // 点击过列头就按那一列排（新结果到达时也保持同一排序）。
+        sort_results_model();
+
+        // 每个进程占了多少个句柄：0 个说明只是模块映射（文件被当成 DLL/EXE 加载）
+        const std::map<DWORD, int> handle_counts = count_handles_by_pid(ui().handles);
 
         if (ui().list == nullptr)
         {
@@ -151,6 +236,66 @@ namespace gui::detail
             ++index;
         }
 
+        SendMessageW(ui().list, WM_SETREDRAW, TRUE, 0);
+        InvalidateRect(ui().list, nullptr, TRUE);
+        update_button_states();
+    }
+
+    void sort_results_by_column(int column)
+    {
+        if (column < 0 || column >= COLUMN_COUNT)
+        {
+            return;
+        }
+        if (ui().sort_column == column)
+        {
+            ui().sort_ascending = !ui().sort_ascending;
+        }
+        else
+        {
+            ui().sort_column = column;
+            ui().sort_ascending = true;
+        }
+
+        // 排序后行号会变：按 PID 记住选中项与焦点，排序完再恢复，避免选中项跳到别的进程上。
+        std::set<DWORD> selected_pids;
+        for (int row : selected_rows())
+        {
+            if (const auto* process = result_at(row))
+            {
+                selected_pids.insert(process->pid);
+            }
+        }
+        DWORD focus_pid = 0;
+        const int focus_row = ListView_GetNextItem(ui().list, -1, LVNI_FOCUSED);
+        if (const auto* process = result_at(focus_row))
+        {
+            focus_pid = process->pid;
+        }
+
+        fill_list();   // fill_list 会先按 ui().sort_column 排序再渲染
+        update_sort_header();
+
+        SendMessageW(ui().list, WM_SETREDRAW, FALSE, 0);
+        ListView_SetItemState(ui().list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        int focus_target = -1;
+        for (int row = 0; row < static_cast<int>(ui().results.size()); ++row)
+        {
+            const DWORD pid = ui().results[row].pid;
+            if (selected_pids.count(pid) != 0)
+            {
+                ListView_SetItemState(ui().list, row, LVIS_SELECTED, LVIS_SELECTED);
+            }
+            if (focus_target < 0 && focus_pid != 0 && pid == focus_pid)
+            {
+                focus_target = row;
+            }
+        }
+        if (focus_target >= 0)
+        {
+            ListView_SetItemState(ui().list, focus_target, LVIS_FOCUSED, LVIS_FOCUSED);
+            ListView_EnsureVisible(ui().list, focus_target, FALSE);
+        }
         SendMessageW(ui().list, WM_SETREDRAW, TRUE, 0);
         InvalidateRect(ui().list, nullptr, TRUE);
         update_button_states();
